@@ -71,6 +71,9 @@ from api.validation import validate_config
 
 REPO_ROOT = pathlib.Path(__file__).parent.parent
 
+#: Strong references to running launch_run tasks (see api_create_run).
+_launch_tasks: set[asyncio.Task] = set()
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -289,7 +292,11 @@ async def api_create_run(config: SimulationConfig) -> dict | JSONResponse:
     # Fire-and-forget — create_task schedules on the running event loop.
     # do not await so the HTTP response returns immediately.
     # (Looked up on the module so tests can patch run_manager.launch_run.)
-    asyncio.create_task(run_manager.launch_run(run_id, str(config_path), REPO_ROOT))
+    # The loop keeps only weak references to tasks: hold one until it finishes, or the
+    # task can be garbage-collected mid-run (asyncio docs, create_task).
+    task = asyncio.create_task(run_manager.launch_run(run_id, str(config_path), REPO_ROOT))
+    _launch_tasks.add(task)
+    task.add_done_callback(_launch_tasks.discard)
 
     return {"run_id": run_id, "status": "RUNNING", "seed": seed, "warnings": checked["warnings"]}
 

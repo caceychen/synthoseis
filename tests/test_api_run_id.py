@@ -95,3 +95,24 @@ def test_export_filename_is_sanitised_for_legacy_ids(dash_client, dash_make_run)
     resp = dash_client.get("/api/runs/" + 'old"id%0D%0AX: y'.replace(" ", "%20") + "/export/parameters")
     assert resp.status_code == 200
     assert resp.headers["content-disposition"] == 'attachment; filename="run_old_id__X__y_parameters.json"'
+
+
+def test_launch_task_is_strongly_referenced_until_done(dash_client, dash_valid_config, monkeypatch):
+    """asyncio keeps only weak refs to tasks; api_create_run must hold one until it finishes."""
+    import api.main as main
+
+    seen = {}
+
+    async def fake_launch(run_id, *a):
+        seen["held"] = any(not t.done() for t in main._launch_tasks)
+
+    monkeypatch.setattr(rm, "launch_run", fake_launch)
+    assert dash_client.post("/api/runs", json={**dash_valid_config, "run_id": "held"}).status_code == 200
+    import time
+
+    for _ in range(100):
+        if "held" in seen and not main._launch_tasks:
+            break
+        time.sleep(0.02)
+    assert seen["held"] is True
+    assert main._launch_tasks == set()  # discarded once done
