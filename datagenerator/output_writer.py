@@ -13,9 +13,15 @@ Compression note (OPT-2):
 """
 from __future__ import annotations
 
+import importlib.metadata
+import json
+import os
+import platform
+import subprocess
 import warnings
 import numpy as np
 import xarray as xr
+import zarr
 from zarr.codecs import BloscCodec, BloscShuffle
 
 # ---------------------------------------------------------------------------
@@ -94,3 +100,111 @@ def read_volume_from_zarr(path: str, name: str = "data") -> np.ndarray:
     """
     ds = xr.open_zarr(path)
     return ds[name].values
+
+
+# ---------------------------------------------------------------------------
+# Run metadata (BL-3): seed + provenance stored in each output store's attrs
+# ---------------------------------------------------------------------------
+#: Root-attribute key under which run metadata is stored in every output store.
+RUN_METADATA_KEY = "synthoseis_run"
+
+
+def _json_safe(obj):
+    """Round-trip through JSON so numpy scalars, tuples, Paths etc. become plain types."""
+    return json.loads(json.dumps(obj, default=str))
+
+
+def _git_sha(repo_dir: str) -> str | None:
+    """Commit hash of the checkout containing ``repo_dir``; None if unavailable."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        return out.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def build_run_metadata(cfg, run_args: dict | None = None) -> dict:
+    """Collect reproducibility metadata for a finished run (JSON-serialisable).
+
+    Contains the seed information (the ``SeedSequence`` entropy that fully
+    determines the run), the config and arguments used, and the package / git /
+    library versions. Deliberately free of timestamps so that two runs with the
+    same seed and config produce identical metadata.
+
+    Parameters
+    ----------
+    cfg : Parameters
+        The run's ``Parameters`` object (after ``setup_model``).
+    run_args : dict | None
+        Arguments passed to ``build_model`` (config file, run id, test mode,
+        seed, rpm factors ...).
+    """
+    run_args = dict(run_args or {})
+    requested_seed = run_args.get("seed")
+    if requested_seed is not None:
+        seed_source = "argument"
+    elif getattr(cfg, "test_mode", None) is not None:
+        seed_source = "test_mode"
+    else:
+        seed_source = "random"
+    try:
+        package_version = importlib.metadata.version("synthoseis")
+    except importlib.metadata.PackageNotFoundError:
+        package_version = None
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    meta = {
+        "schema_version": 1,
+        # Requested seed (None if not given) and the entropy that was actually
+        # used. Entropy is a string because it can exceed 2**53 for random seeds.
+        "seed": requested_seed,
+        "seed_entropy": str(getattr(cfg, "effective_seed", None)),
+        "seed_source": seed_source,
+        "seed_global_numpy_rng": bool(getattr(cfg, "seed_global_numpy_rng", False)),
+        "fault_count_from_config": bool(getattr(cfg, "fault_count_from_config", False)),
+        "run_args": run_args,
+        "config": getattr(cfg, "parameters_json", None),
+        "versions": {
+            "synthoseis": package_version,
+            "git_sha": _git_sha(repo_dir),
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "xarray": xr.__version__,
+            "zarr": zarr.__version__,
+        },
+    }
+    return _json_safe(meta)
+
+
+def stamp_run_metadata(root_dir: str, metadata: dict, extra_stores=()) -> list[str]:
+    """Add ``metadata`` to the root attrs of every ``*.zarr`` store under ``root_dir``.
+
+    Only group attributes are touched (``zarr.json`` / ``.zattrs``); array data
+    and chunk files are not rewritten, so volumes stay byte-identical.
+    Consolidated metadata is refreshed so ``xarray.open_zarr`` sees the attrs.
+
+    Returns the list of stores that were stamped. Per-store failures are
+    reported with a warning rather than raised: provenance must not abort a
+    long run whose volumes are already on disk.
+    """
+    paths = []
+    for dirpath, dirnames, _ in os.walk(root_dir):
+        for d in list(dirnames):
+            if d.endswith(".zarr"):
+                paths.append(os.path.join(dirpath, d))
+                dirnames.remove(d)  # do not descend into a store
+    paths.extend(str(p) for p in extra_stores if p and os.path.isdir(str(p)))
+
+    stamped = []
+    for path in paths:
+        try:
+            group = zarr.open_group(path, mode="r+")
+            group.attrs[RUN_METADATA_KEY] = metadata
+            if getattr(group.metadata, "consolidated_metadata", None) is not None:
+                zarr.consolidate_metadata(path)
+            stamped.append(path)
+        except Exception as exc:  # noqa: BLE001 - metadata is best-effort
+            warnings.warn(f"could not write run metadata to {path}: {exc}", stacklevel=2)
+    return stamped
