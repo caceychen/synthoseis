@@ -159,7 +159,7 @@ describe("SliceViewer", () => {
     ).toBeInTheDocument();
   });
 
-  it("passes inline x-axis label 'crossline' and y-axis label 'time'", () => {
+  it("labels inline axes with units: crossline traces vs time samples", () => {
     render(
       <SliceViewer
         folderPath="seismic__20260517_abc"
@@ -171,11 +171,11 @@ describe("SliceViewer", () => {
       />
     );
     const chart = screen.getByTestId("plotly-heatmap");
-    expect(chart).toHaveAttribute("data-x-title", "crossline");
-    expect(chart).toHaveAttribute("data-y-title", "time");
+    expect(chart).toHaveAttribute("data-x-title", "Crossline (trace no.)");
+    expect(chart).toHaveAttribute("data-y-title", "Time (sample no.)");
   });
 
-  it("passes crossline x-axis label 'inline' and y-axis label 'time'", () => {
+  it("labels crossline axes with units: inline traces vs time samples", () => {
     render(
       <SliceViewer
         folderPath="seismic__20260517_abc"
@@ -187,8 +187,8 @@ describe("SliceViewer", () => {
       />
     );
     const chart = screen.getByTestId("plotly-heatmap");
-    expect(chart).toHaveAttribute("data-x-title", "inline");
-    expect(chart).toHaveAttribute("data-y-title", "time");
+    expect(chart).toHaveAttribute("data-x-title", "Inline (trace no.)");
+    expect(chart).toHaveAttribute("data-y-title", "Time (sample no.)");
   });
 
   it("calls useZarrSlice with the correct arguments", () => {

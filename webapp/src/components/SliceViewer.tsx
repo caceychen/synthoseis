@@ -1,13 +1,22 @@
+/**
+ * SliceViewer — loads one slice of a run volume (plus optional outline
+ * overlays) from zarr and renders it with SliceHeatmap.
+ */
 import React from "react";
-import { NonIdealState, Spinner } from "@blueprintjs/core";
-import createPlotlyComponent from "react-plotly.js/factory";
-// plotly.js-dist-min is externalised (loaded from CDN in index.html).
-// The factory pattern binds react-plotly.js to the window.Plotly global.
-declare const Plotly: Parameters<typeof createPlotlyComponent>[0];
-const Plot = createPlotlyComponent(Plotly);
+import { NonIdealState, Spinner, Tag, Intent } from "@blueprintjs/core";
 import type { VolumeInfo } from "../types/manifest";
 import useZarrSlice from "../hooks/useZarrSlice";
-import { resolveColorscale } from "./ColormapSelector";
+import { useSlices } from "../hooks/zarrSlice";
+import type { SliceRequest } from "../hooks/zarrSlice";
+import SliceHeatmap from "./SliceHeatmap";
+import type { OverlayData } from "./SliceHeatmap";
+import { defaultRangeMode, volumeSampleRate } from "./sliceUtils";
+import type { RangeMode, Voxel } from "./sliceUtils";
+
+export interface OverlaySpec extends SliceRequest {
+  label: string;
+  color: string;
+}
 
 interface SliceViewerProps {
   folderPath: string;
@@ -16,7 +25,17 @@ interface SliceViewerProps {
   sliceIndex: number;
   colormap: string;
   reversed: boolean;
+  /** Default: symmetric for Seismic volumes, min–max otherwise. */
+  rangeMode?: RangeMode;
+  /** Sample interval (ms) for the time axis when the volume has no `sample_rate_ms` attr. */
+  sampleRateMs?: number;
+  overlays?: OverlaySpec[];
+  marker?: Voxel | null;
+  onVoxelClick?: (v: Voxel) => void;
+  onGraphReady?: (gd: HTMLElement) => void;
 }
+
+const NO_OVERLAYS: OverlaySpec[] = [];
 
 export default function SliceViewer({
   folderPath,
@@ -25,6 +44,12 @@ export default function SliceViewer({
   sliceIndex,
   colormap,
   reversed,
+  rangeMode,
+  sampleRateMs,
+  overlays = NO_OVERLAYS,
+  marker,
+  onVoxelClick,
+  onGraphReady,
 }: SliceViewerProps): React.ReactElement {
   const { data, shape, loading, error } = useZarrSlice(
     folderPath,
@@ -33,6 +58,11 @@ export default function SliceViewer({
     sliceType,
     sliceIndex
   );
+  const requests = React.useMemo(
+    () => overlays.map(({ id, storeUrl, variable }) => ({ id, storeUrl, variable })),
+    [overlays]
+  );
+  const ov = useSlices(requests, sliceType, sliceIndex);
 
   if (loading) {
     return (
@@ -52,90 +82,38 @@ export default function SliceViewer({
     );
   }
 
-  // Transpose: zarrita returns [axis0, axis1] but we want the depth/time axis
-  // on the y-axis (vertical) and the spatial axis on x.
-  // Original shape: [rows, cols] = e.g. [crosslines, time] for an inline slice.
-  // After transpose: z[col][row] so time runs along rows (y) and space along cols (x).
-  const [rows, cols] = shape;
-  const z: number[][] = [];
-  for (let c = 0; c < cols; c++) {
-    const row: number[] = [];
-    for (let r = 0; r < rows; r++) {
-      row.push(data[r * cols + c]);
-    }
-    z.push(row);
-  }
-
-  // Symmetric colour range: find the largest absolute value in the slice so
-  // that 0 always maps to the centre of the colormap (standard seismic display).
-  // isFinite guard skips any NaN/Infinity samples that would corrupt the range.
-  let absMax = 0;
-  for (let i = 0; i < data.length; i++) {
-    const a = Math.abs(data[i]);
-    if (isFinite(a) && a > absMax) absMax = a;
-  }
-  // Guard against an all-zero slice — fall back to ±1 so the plot is still visible.
-  if (absMax === 0) absMax = 1;
-
-  // y-axis autorange "reversed" puts index 0 at the top so depth/time
-  // values increase downward, matching standard seismic display convention.
-  const isTimeslice = sliceType === "timeslice";
+  const overlayData: OverlayData[] = overlays
+    .filter((o) => ov.slices[o.id])
+    .map((o) => ({ id: o.id, label: o.label, color: o.color, ...ov.slices[o.id] }));
+  const overlayErrors = Object.entries(ov.errors);
 
   return (
-    <Plot
-      data={[
-        {
-          type: "heatmapgl",
-          z,
-          colorscale: resolveColorscale(colormap, reversed),
-          zmin: -absMax,
-          zmax: absMax,
-          showscale: true,
-          hoverinfo: "z",
-        } as Plotly.Data,
-      ]}
-      layout={{
-        paper_bgcolor: "transparent",
-        plot_bgcolor: "transparent",
-        font: { color: "#f5f8fa" },
-        margin: { t: 24, l: 48, r: 24, b: 48 },
-        xaxis: {
-          color: "#8a9ba8",
-          title: { text: _xLabel(sliceType, volume) },
-        },
-        yaxis: {
-          color: "#8a9ba8",
-          title: { text: _yLabel(sliceType, volume) },
-          // For inline/crossline the y-axis is depth/time — increase downward.
-          // For timeslices the y-axis is a spatial dimension — normal orientation.
-          autorange: isTimeslice ? true : "reversed",
-          scaleanchor: undefined,
-        },
-        autosize: true,
-      }}
-      useResizeHandler
-      style={{ width: "100%", minHeight: 400 }}
-      config={{ responsive: true, displayModeBar: true }}
-    />
+    <div>
+      <SliceHeatmap
+        data={data}
+        shape={shape}
+        sliceType={sliceType}
+        sliceIndex={sliceIndex}
+        dims={volume.dims}
+        colormap={colormap}
+        reversed={reversed}
+        rangeMode={rangeMode ?? defaultRangeMode(volume.group)}
+        sampleRateMs={volumeSampleRate(volume, sampleRateMs)}
+        colorbarTitle={volume.variable}
+        overlays={overlayData}
+        marker={marker}
+        onVoxelClick={onVoxelClick}
+        onGraphReady={onGraphReady}
+      />
+      {overlayErrors.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {overlayErrors.map(([id, msg]) => (
+            <Tag key={id} intent={Intent.WARNING} minimal>
+              Overlay {overlays.find((o) => o.id === id)?.label ?? id} failed to load: {msg}
+            </Tag>
+          ))}
+        </div>
+      )}
+    </div>
   );
-}
-
-function _xLabel(sliceType: string, volume: VolumeInfo): string {
-  const dims = volume.dims;
-  switch (sliceType) {
-    case "inline":    return dims[1] ?? "crossline";
-    case "crossline": return dims[0] ?? "inline";
-    case "timeslice":
-    default:          return dims[1] ?? "crossline";
-  }
-}
-
-function _yLabel(sliceType: string, volume: VolumeInfo): string {
-  const dims = volume.dims;
-  switch (sliceType) {
-    case "inline":    return dims[2] ?? "time";
-    case "crossline": return dims[2] ?? "time";
-    case "timeslice":
-    default:          return dims[0] ?? "inline";
-  }
 }
