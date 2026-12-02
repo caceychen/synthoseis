@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import sqlite3
 import sys
@@ -248,21 +249,8 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
             _set_log_path(run_id, str(log_path))
         except sqlite3.Error:
             pass
-        try:
-            with open(log_path, "w", errors="replace") as logf:
-                assert process.stdout is not None
-                while True:
-                    raw = await process.stdout.readline()
-                    if raw == b"":
-                        break
-                    line = raw.decode(errors="replace").rstrip()
-                    logf.write(line + "\n")
-                    logf.flush()
-                    await live.append(line)
-        except OSError as exc:  # log file not writable: keep draining, keep going
-            await live.append(f"(could not write {log_path}: {exc})")
-            while await process.stdout.readline() != b"":
-                pass
+        assert process.stdout is not None
+        await _capture_output(process.stdout, log_path, live)
         return_code = await process.wait()
         _processes.pop(run_id, None)
         timer = _kill_timers.pop(run_id, None)
@@ -301,6 +289,66 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
     await live.finish()
     # Keep the buffer briefly for late SSE subscribers, then rely on the log file.
     asyncio.get_running_loop().call_later(60, lambda: _live_logs.pop(run_id, None) if _live_logs.get(run_id) is live else None)
+
+
+_LINE_BREAK = re.compile(rb"\r\n|\r|\n")
+#: Output is read in chunks of this size (never ``readline``: its 64 KiB limit raises on
+#: a long tqdm ``\r`` progress stream that has no ``\n``).
+READ_CHUNK = 64 * 1024
+#: A "line" longer than this (no line break at all) is emitted in pieces.
+MAX_LINE_BYTES = 1024 * 1024
+
+
+async def _iter_lines(stream: asyncio.StreamReader) -> AsyncGenerator[bytes, None]:
+    """Yield non-empty output lines, split on ``\n``, ``\r\n`` *and* ``\r`` (progress bars)."""
+    buf = b""
+    while chunk := await stream.read(READ_CHUNK):
+        buf += chunk
+        # A trailing \r may be the first half of \r\n: keep it for the next chunk.
+        hold = b"\r" if buf.endswith(b"\r") else b""
+        *lines, buf = _LINE_BREAK.split(buf[: len(buf) - len(hold)])
+        buf += hold
+        for line in lines:
+            if line:
+                yield line
+        while len(buf) > MAX_LINE_BYTES:
+            yield buf[:MAX_LINE_BYTES]
+            buf = buf[MAX_LINE_BYTES:]
+    for line in _LINE_BREAK.split(buf):
+        if line:
+            yield line
+
+
+async def _capture_output(stream: asyncio.StreamReader, log_path: Path, live: _LiveLog) -> None:
+    """Drain the child's output to the log file and the live buffer until EOF.
+
+    The pipe is always read to the end, whatever goes wrong here (an undrained pipe
+    blocks the child once the OS buffer fills, leaving the run RUNNING forever).
+    """
+    logf = None
+    try:
+        logf = open(log_path, "w", errors="replace")
+    except OSError as exc:  # log file not writable: keep draining, keep going
+        await live.append(f"(could not write {log_path}: {exc})")
+    try:
+        async for raw in _iter_lines(stream):
+            line = raw.decode(errors="replace").rstrip()
+            if logf is not None:
+                try:
+                    logf.write(line + "\n")
+                    logf.flush()
+                except OSError as exc:
+                    await live.append(f"(could not write {log_path}: {exc})")
+                    logf.close()
+                    logf = None
+            await live.append(line)
+    except Exception as exc:  # never strand the run: report it and discard the rest
+        await live.append(f"(output capture failed: {type(exc).__name__}: {exc}; remaining output discarded)")
+        while await stream.read(READ_CHUNK):
+            pass
+    finally:
+        if logf is not None:
+            logf.close()
 
 
 def _sse(line: str) -> str:

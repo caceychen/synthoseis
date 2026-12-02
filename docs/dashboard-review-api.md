@@ -252,6 +252,9 @@ else absent, or whose array is shorter than `k` (seismic has one sample fewer th
   in-memory buffer. Previously an unread stdout pipe filled after ~64 KB and froze the simulation unless the
   UI was streaming logs. `GET /api/runs/{id}/logs` (SSE) now replays everything so far, then follows live,
   and for finished runs replays the log file; the stream always ends with `event: status`.
+* Output is read in 64 KiB chunks and split on `\n`, `\r\n` **and `\r`** (tqdm progress updates become
+  separate lines; empty lines are dropped; an unbroken line is cut every 1 MiB). The old `readline()`
+  raised past 64 KiB without a newline and left the run stuck in RUNNING.
 * The subprocess uses `sys.executable` instead of a bare `python` (not on `PATH` on some hosts).
 * `DELETE /api/runs/{run_id}` cancels only a run whose process is **live** in this API process
   (→ `FAILED`, `"Cancelled by user"`). Otherwise it returns **409**
