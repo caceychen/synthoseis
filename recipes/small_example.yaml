@@ -1,0 +1,10 @@
+# Small quick-look model on the example RPM.
+# Adapted from geocrawler recipes/small_watm.yaml (WATM is not in synthoseis).
+reference_rpm: example
+seed: 42
+cube_shape: [100, 100, 600]
+angles:
+  count: 3
+  increment: 9
+  start: 9
+noise: medium

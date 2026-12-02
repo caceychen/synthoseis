@@ -52,3 +52,20 @@ Every run writes its seed to `project_folder`. Pass it back via `--seed`:
 ```bash
 uv run python main.py --config config/example.json --num_runs 1 --seed 3141592653
 ```
+
+## Describe a run with a recipe (optional)
+
+A recipe is a short YAML file that starts from a reference config and sets
+the cube shape, angles, noise level, seed and any other keys (`overrides`).
+See `recipes/README.md` for the schema.
+
+```bash
+# Print the resolved plan (angles, cube, noise, warnings, runtime estimate) only
+uv run python main.py --recipe recipes/small_example.yaml --preview_only
+
+# Print the plan, ask for confirmation, then build
+uv run python main.py --recipe recipes/small_example.yaml
+
+# Batch: no prompt
+uv run python main.py --recipe recipes/small_example.yaml --yes --num_runs 5
+```

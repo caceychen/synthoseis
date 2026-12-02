@@ -1,0 +1,14 @@
+# Medium model, 8 angles, QC plots off.
+# Adapted from geocrawler recipes/medium_watm_avo.yaml: its avo_distribution and
+# fluid_distribution are not applied in synthoseis (the resolver would warn), so
+# they are left out here.
+reference_rpm: example
+seed: 42
+cube_shape: [150, 150, 1000]
+angles:
+  count: 8
+  increment: 4
+  start: 7
+noise: medium
+overrides:
+  extra_qc_plots: false

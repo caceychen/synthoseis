@@ -1,0 +1,10 @@
+reference_rpm: example
+seed: 7
+cube_shape: [64, 64, 600]
+angles:
+  explicit: [7, 15, 24]
+noise:
+  signal_to_noise_ratio_db: [6.0, 8.0, 12.0]
+overrides:
+  extra_qc_plots: false
+  include_salt: false
