@@ -253,6 +253,9 @@ class SeismicVolume(Geomodel):
         normalised_cumsum = self.postprocess_rfc_cubes(
             self.rfc_noise_added[:], "", stack=True
         )
+        if getattr(self.cfg, "ava_labels", False):
+            # Opt-in, read-only on existing volumes; no RNG draws.
+            self.write_ava_label_volumes(normalised_cumsum)
         self.apply_augmentations(normalised_cumsum, name="cumsum")
         if self.cfg.model_qc_volumes:
             _ = self.postprocess_rfc_cubes(self.rfc_raw[:], "noise_free", bb=False)
@@ -262,6 +265,74 @@ class SeismicVolume(Geomodel):
                 )
             normalised_cumsum_rmo = self.apply_rmo(normalised_cumsum)
             self.apply_augmentations(normalised_cumsum_rmo, name="cumsum_RMO")
+
+    def write_ava_label_volumes(self, final_data):
+        """Write measured AVA labels and AVA semantics (opt-in ``ava_labels``).
+
+        Ported from geocrawler's ``measure_clean_ava`` / ``measure_final_ava`` /
+        ``write_ava_semantic_labels``; output goes to ``<run>/ava/`` instead of
+        the scratch model store. Reads ``rfc_raw`` (clean path), ``final_data``
+        (the normalised cumsum volumes, final path) and the oil/gas closure
+        volumes; draws no random numbers and modifies nothing.
+
+        Near/far for the class labels are the first/last of ``self.angles``
+        (so the 0 and 45 degree QC angles when ``model_qc_volumes`` is on, as
+        in geocrawler); the angles are recorded in the attrs. Labels are muted
+        above horizon 1 minus 5 samples, with the depth maps converted from ms
+        to samples (geocrawler passed ms directly).
+        """
+        from datagenerator.ava import (
+            AVA_LABEL_ENCODING,
+            build_baseline_ava_semantic_labels,
+            measure_ava_volumes,
+        )
+        from datagenerator.output_writer import write_ava_volumes
+
+        angles = [int(a) if float(a).is_integer() else float(a) for a in self.angles]
+        depth_samples = np.asarray(self.faults.faulted_depth_maps, dtype=np.float64) / self.cfg.digi
+        common = {
+            "angles_deg": angles,
+            "near_angle_deg": angles[0],
+            "far_angle_deg": angles[-1],
+            "sample_rate_ms": self.cfg.digi,
+        }
+        label_attrs = {
+            "encoding": AVA_LABEL_ENCODING,
+            "classification": "near/far amplitude rules of datagenerator.ava.compute_ava_class_labels",
+            "mute": "zero above depth horizon 1 minus 5 samples",
+        }
+        volumes = {}
+        for tag, source, data in (
+            ("clean", "rfc_raw (noise-free reflectivity)", self.rfc_raw[:]),
+            ("final", "normalised cumsum (noise added, band-limited)", final_data),
+        ):
+            intercept, gradient, labels = measure_ava_volumes(angles, data, depth_samples)
+            volumes[f"intercept_{tag}"] = (
+                intercept, "intercept",
+                {"source": source, "description": "Shuey intercept A of R = A + B sin^2(theta)"},
+            )
+            volumes[f"gradient_{tag}"] = (
+                gradient, "gradient",
+                {"source": source, "description": "Shuey gradient B of R = A + B sin^2(theta)"},
+            )
+            volumes[f"ava_measured_{tag}"] = (
+                labels, "label",
+                {"source": source, "description": f"measured AVA class ({tag} path)", **label_attrs},
+            )
+
+        interface_top, _, _, validity_body = build_baseline_ava_semantic_labels(
+            self.traps.oil_closures[:], self.traps.gas_closures[:]
+        )
+        volumes["interface_top"] = (
+            interface_top, "label",
+            {"description": "1 at the top interface of each oil/gas closure body, on the "
+                            "reflectivity axis (same length as the seismic time axis)"},
+        )
+        volumes["ava_validity_body"] = (
+            validity_body, "label",
+            {"description": "1 inside oil or gas closures (model time axis, as closures/)"},
+        )
+        return write_ava_volumes(self.cfg.work_subfolder, volumes, common)
 
     def _scale_seismic(self, data):
         """Apply scaling factor to final seismic data volumes"""

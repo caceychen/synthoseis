@@ -103,6 +103,49 @@ def read_volume_from_zarr(path: str, name: str = "data") -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# Opt-in AVA outputs (config flag ``ava_labels``)
+# ---------------------------------------------------------------------------
+#: Sub-folder of the run folder that holds the opt-in AVA stores.
+AVA_OUTPUT_DIR = "ava"
+#: Bumped when the layout or meaning of the AVA stores changes.
+AVA_SCHEMA_VERSION = 1
+
+
+def write_ava_volumes(
+    work_subfolder: str,
+    volumes: dict,
+    common_attrs: dict | None = None,
+    dims: tuple[str, ...] = ("inline", "crossline", "time"),
+) -> list[str]:
+    """Write the opt-in AVA volumes, one xarray/zarr store each, to ``<run>/ava/``.
+
+    Same one-variable-per-store layout as ``closures/`` and ``seismic/`` so the
+    manifest and viewer can read them unchanged.
+
+    Parameters
+    ----------
+    work_subfolder : str
+        Run output folder; stores go to ``<work_subfolder>/ava/<name>.zarr``.
+    volumes : dict
+        ``store name -> (array, variable name, attrs)``.
+    common_attrs : dict | None
+        Attributes added to every variable (store-specific attrs win).
+    """
+    out_dir = os.path.join(work_subfolder, AVA_OUTPUT_DIR)
+    os.makedirs(out_dir, exist_ok=True)
+    common = {"ava_schema_version": AVA_SCHEMA_VERSION, **(common_attrs or {})}
+    paths = []
+    for store_name, (arr, var_name, attrs) in volumes.items():
+        path = os.path.join(out_dir, f"{store_name}.zarr")
+        write_volume_to_zarr(
+            arr, path, name=var_name, dims=dims,
+            attrs=_json_safe({**common, **(attrs or {})}),
+        )
+        paths.append(path)
+    return paths
+
+
+# ---------------------------------------------------------------------------
 # Run metadata (BL-3): seed + provenance stored in each output store's attrs
 # ---------------------------------------------------------------------------
 #: Root-attribute key under which run metadata is stored in every output store.
@@ -175,6 +218,9 @@ def build_run_metadata(cfg, run_args: dict | None = None) -> dict:
             "zarr": zarr.__version__,
         },
     }
+    # Recorded only when enabled, so default-run metadata is unchanged.
+    if getattr(cfg, "ava_labels", False) is True:
+        meta["ava_labels"] = True
     return _json_safe(meta)
 
 

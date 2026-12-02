@@ -61,6 +61,11 @@ are filled randomly with brine, oil, or gas. Smaller closures revert to brine.
 
 Output is one seismic volume per entry in `incident_angles`.
 
+Optional (`"ava_labels": true`): measured AVA class labels, Shuey
+intercept/gradient and closure AVA semantics are computed from the
+noise-free reflectivity and the final stacks and written to `<run>/ava/`
+(`datagenerator/ava.py`). Read-only on the other volumes; no random draws.
+
 ## 8. Output writing
 
 `write_volume_to_zarr` serialises each volume to a chunked Zarr store under
