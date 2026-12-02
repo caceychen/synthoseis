@@ -167,7 +167,10 @@ fire several `POST`s with `seed`, `seed+1`, … (the queue runs two at a time).
   high-cut 20–100 Hz, column height 10–1000, closure voxels 100–10000, …
 * **Cross-field rules**, attributed to the field to edit: `max_number_faults > min_number_faults`
   (equal values are an error: the count is drawn with `rng.integers(min, max)`, max exclusive, which
-  raises `low >= high`; use `max = min + 1` for exactly `min` faults),
+  raises `low >= high`; use `max = min + 1` for exactly `min` faults). **Exception:** with
+  `fault_count_from_config: true` the draw is inclusive, so `min == max` is a valid fixed count, the
+  `max ≤ 5` warning does not apply, and instead `min_number_faults >= 1` and `max_number_faults >= 2`
+  are required (errors on the respective field),
   `thickness_min < thickness_max`, `sand_layer_fraction.min < .max`, `seabed_min_depth[0] < [1]`,
   ordered low/high pairs, SNR `min ≤ mode ≤ max`.
 * `project` must be an RPM known to `select_rpm` (the run would `sys.exit` otherwise).

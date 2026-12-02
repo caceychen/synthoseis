@@ -94,6 +94,55 @@ def test_launch_rejects_equal_fault_counts(dash_client, dash_valid_config):
     assert "max_number_faults" in resp.json()["fields"]
 
 
+def test_equal_fault_counts_are_allowed_when_fault_count_comes_from_config(dash_client):
+    """With ``fault_count_from_config`` the range is inclusive, so min == max is a fixed count.
+
+    The "min == max" error exists because the legacy draw ``integers(min, max)`` raises; the
+    opt-in flag does not use that draw (integration of fix/dashboard-hardening and
+    feat/fault-count-config-flag).
+    """
+    for n in (2, 4, 8):
+        out = _validate(dash_client, fault_count_from_config=True, min_number_faults=n, max_number_faults=n)
+        assert out["valid"] is True, out
+        assert out["errors"] == {}
+        # The legacy "integers(5, max)" stair-case warning does not apply to the inclusive draw.
+        assert "max_number_faults" not in out["warnings"]
+
+
+def test_fault_count_flag_rules_are_attributed_to_the_fields(dash_client):
+    low_max = _validate(dash_client, fault_count_from_config=True, min_number_faults=1, max_number_faults=1)
+    assert low_max["valid"] is False
+    assert list(low_max["errors"]) == ["max_number_faults"]
+    assert ">= 2" in low_max["errors"]["max_number_faults"]
+    assert "stair_case" in low_max["errors"]["max_number_faults"]
+
+    zero_min = _validate(dash_client, fault_count_from_config=True, min_number_faults=0, max_number_faults=4)
+    assert zero_min["valid"] is False
+    assert list(zero_min["errors"]) == ["min_number_faults"]
+    assert ">= 1" in zero_min["errors"]["min_number_faults"]
+
+    ok = _validate(dash_client, fault_count_from_config=True, min_number_faults=1, max_number_faults=2)
+    assert ok["valid"] is True
+
+
+def test_legacy_fault_rules_unchanged_when_flag_false(dash_client):
+    eq = _validate(dash_client, fault_count_from_config=False, min_number_faults=3, max_number_faults=3)
+    assert eq["valid"] is False
+    assert "greater than min_number_faults" in eq["errors"]["max_number_faults"]
+    ok = _validate(dash_client, fault_count_from_config=False, min_number_faults=0, max_number_faults=1)
+    assert "min_number_faults" not in ok["errors"]
+
+
+def test_launch_fault_count_rules_with_flag(dash_client, dash_valid_config):
+    """POST /api/runs (same validator) must agree with /api/config/validate."""
+    bad = {**dash_valid_config, "fault_count_from_config": True, "min_number_faults": 1, "max_number_faults": 1}
+    resp = dash_client.post("/api/runs", json=bad)
+    assert resp.status_code == 422
+    assert "max_number_faults" in resp.json()["fields"]
+    legacy_eq = {**dash_valid_config, "min_number_faults": 6, "max_number_faults": 6}
+    assert dash_client.post("/api/runs", json=legacy_eq).status_code == 422
+
+
 def test_warnings_for_known_fault_count_failure_modes(dash_client):
     low = _validate(dash_client, min_number_faults=1, max_number_faults=4)
     assert low["valid"] is True

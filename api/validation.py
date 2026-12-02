@@ -13,7 +13,9 @@ knows nothing about *sensible* ranges.  This module wraps it and adds:
   surprising in the pipeline (e.g. ``max_number_faults <= 5`` with the
   stair-case fault mode).  ``min_number_faults == max_number_faults`` is an
   *error*: ``Parameters._fault_settings`` calls ``rng.integers(n, n)``, which
-  always raises.
+  always raises.  Both legacy rules apply only while ``fault_count_from_config``
+  is off; with it on the draw is inclusive (min == max = fixed count) and the
+  flag's own rules (``min >= 1``, ``max >= 2``) are reported instead.
 
 The result is always a ``field -> message`` map, keyed by the JSON path of the
 offending value (``"max_number_faults"``, ``"sand_layer_fraction.max"``,
@@ -203,10 +205,26 @@ def validate_config(raw: Any) -> dict[str, Any]:
         return tuple(vals)
 
     mn, mx = num("min_number_faults"), num("max_number_faults")
+    # ``fault_count_from_config`` switches every fault mode to an *inclusive* draw from
+    # [min, max] (Parameters._draw_fault_count).  Under it min == max is a valid fixed count
+    # and the legacy exclusive-draw rules below do not apply; instead the flag's own
+    # requirements are reported against the field to edit (they are also enforced, as a
+    # model-level error, by SimulationConfig).
+    count_from_config = raw.get("fault_count_from_config") is True
     if mn is not None and mx is not None and mn > mx and "max_number_faults" not in errors:
         errors["max_number_faults"] = (
             f"max_number_faults ({_fmt(mx)}) must be >= min_number_faults ({_fmt(mn)})"
         )
+    elif count_from_config:
+        if mn is not None and mn < 1 and "min_number_faults" not in errors:
+            errors["min_number_faults"] = (
+                "min_number_faults must be >= 1 when fault_count_from_config is true"
+            )
+        if mx is not None and mx < 2 and "max_number_faults" not in errors:
+            errors["max_number_faults"] = (
+                "max_number_faults must be >= 2 when fault_count_from_config is true "
+                "(the stair_case and horst_and_graben fault modes need at least 2 faults)"
+            )
     elif mn is not None and mx is not None and mn == mx and "max_number_faults" not in errors:
         # Parameters._fault_settings draws rng.integers(min, max) (max exclusive), which
         # raises 'low >= high' when they are equal: the run would always fail.
@@ -266,7 +284,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
         errors["_"] = "; ".join(model_level)
 
     # 7. Warnings: legal but known to bite.
-    if mn is not None and mx is not None and "max_number_faults" not in errors:
+    if mn is not None and mx is not None and "max_number_faults" not in errors and not count_from_config:
         if mx <= 5:
             warnings["max_number_faults"] = (
                 "max_number_faults <= 5: the stair-case fault mode draws integers(5, max) "
