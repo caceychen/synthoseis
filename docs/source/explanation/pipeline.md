@@ -36,8 +36,11 @@ each depth.
 
 `Faults` generates fault planes using one of four styles — self-branching,
 staircase, horst-graben, or relay ramp — and deforms all volumes by
-applying the fault displacement field. The number of faults is drawn uniformly
-from `[min_number_faults, max_number_faults]`.
+applying the fault displacement field. By default the number of faults follows
+the legacy per-mode ranges (only `random` mode uses `min_number_faults` /
+`max_number_faults`); set `fault_count_from_config: true` to draw it uniformly
+from `[min_number_faults, max_number_faults]` in every mode (see the
+[config schema](../reference/config-schema.md)).
 
 ## 6. Closure identification
 

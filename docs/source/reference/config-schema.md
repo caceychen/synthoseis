@@ -52,11 +52,36 @@ schema is enforced by `api.config.SimulationConfig` (Pydantic v2).
 | `multiprocess_bp` | `bool` | `true` | Use multiprocessing for bandpass operations. |
 | `model_store_in_memory` | `bool` | `false` | Build the Zarr store in memory (faster, no disk writes during generation). |
 | `cleanup_intermediates` | `bool` | `true` | Delete `work_folder` contents after a successful run. |
+| `fault_count_from_config` | `bool` | `false` | Opt in to honouring `min_number_faults` / `max_number_faults` in **every** fault mode (see below). Leave `false` to reproduce legacy output exactly. |
+
+### `fault_count_from_config`
+
+By default (legacy behaviour) the number of faults ignores most of the config:
+`random` mode draws from `[min_number_faults, max_number_faults)` (upper bound
+exclusive), `self_branching` and `relay_ramp` always draw 3–8, `horst_and_graben`
+always draws 3–6, and `stair_case` draws from `[5, max_number_faults)`, which
+raises `ValueError` when `max_number_faults <= 5`. These draws are kept
+bit-for-bit so existing seeds keep producing the same models (the legacy Python
+output is the parity oracle for the Rust port).
+
+With `"fault_count_from_config": true` every mode draws its fault count
+uniformly from the **inclusive** range `[min_number_faults, max_number_faults]`.
+This changes the RNG draws, so models differ from the legacy ones for the same
+seed. Validation (clear `ValueError` at start-up):
+
+- `min_number_faults` and `max_number_faults` must be integers.
+- `min_number_faults >= 1` and `min_number_faults <= max_number_faults`.
+- `stair_case` and `horst_and_graben` need at least 2 faults. If one of those
+  modes is drawn and `max_number_faults < 2`, the run stops with an error that
+  asks you to raise `max_number_faults`.
+
+Mode-specific fault throw ranges are unchanged.
 
 ## Validation rules
 
 - `thickness_min` must be strictly less than `thickness_max`.
 - `min_number_faults` must be ≤ `max_number_faults`.
+- With `fault_count_from_config: true`, `min_number_faults` must also be ≥ 1.
 - All `cube_shape` dimensions must be positive.
 - `sand_layer_fraction.min` must be less than `sand_layer_fraction.max`.
 

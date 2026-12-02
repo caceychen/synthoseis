@@ -17,6 +17,40 @@ dir_name = os.path.dirname(__file__)
 CONFIG_PATH = os.path.abspath(os.path.join(dir_name, "../config/config_ht.json"))
 
 
+def validate_fault_count_config(min_faults, max_faults) -> None:
+    """Validate ``min_number_faults``/``max_number_faults`` for opt-in use.
+
+    Only applied when ``fault_count_from_config`` is true; the legacy path
+    keeps its historic (unvalidated) behaviour so default runs are unchanged.
+
+    Raises
+    ------
+    ValueError
+        If either value is not an integer, ``min_faults < 1`` or
+        ``min_faults > max_faults``.
+    """
+    for name, value in (
+        ("min_number_faults", min_faults),
+        ("max_number_faults", max_faults),
+    ):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise ValueError(
+                f"{name} must be an integer when fault_count_from_config is true, "
+                f"got {value!r}"
+            )
+    if min_faults < 1:
+        raise ValueError(
+            "min_number_faults must be >= 1 when fault_count_from_config is true, "
+            f"got {min_faults}"
+        )
+    if min_faults > max_faults:
+        raise ValueError(
+            "min_number_faults must be <= max_number_faults when "
+            f"fault_count_from_config is true, got min_number_faults={min_faults} "
+            f"and max_number_faults={max_faults}"
+        )
+
+
 class Parameters:
     """
     Parameter object storing all model parameters.
@@ -660,6 +694,19 @@ class Parameters:
         self.dip_factor_max = d["dip_factor_max"]
         self.min_number_faults = d["min_number_faults"]
         self.max_number_faults = d["max_number_faults"]
+        # Opt-in (default off): draw every fault mode's fault count from
+        # [min_number_faults, max_number_faults] instead of the legacy hard-coded
+        # ranges. Changes RNG draws, so it must stay off to reproduce legacy output.
+        self.fault_count_from_config = d.get("fault_count_from_config", False)
+        if not isinstance(self.fault_count_from_config, bool):
+            raise ValueError(
+                "fault_count_from_config must be true or false, "
+                f"got {self.fault_count_from_config!r}"
+            )
+        if self.fault_count_from_config:
+            validate_fault_count_config(
+                self.min_number_faults, self.max_number_faults
+            )
         self.basin_floor_fans = d["basin_floor_fans"]
         self.pad_samples = d["pad_samples"]
         self.qc_plots = d["extra_qc_plots"]
@@ -770,7 +817,7 @@ class Parameters:
 
         if self.mode == 0:
             # As random as it can be
-            self.number_faults = self.rng.integers(
+            self.number_faults = self._draw_fault_count(
                 self.min_number_faults, self.max_number_faults
             )
             self.fmode = "random"
@@ -779,23 +826,25 @@ class Parameters:
             if self.clustering == 0:
                 self.fmode = "self_branching"
                 # Self Branching. avoid large fault
-                self.number_faults = self.rng.integers(3, 9)
+                self.number_faults = self._draw_fault_count(3, 9)
                 self.low_fault_throw = 5.0 * self.infill_factor
                 self.high_fault_throw = 15.0 * self.infill_factor
             if self.clustering == 1:
                 # Stair case
                 self.fmode = "stair_case"
-                self.number_faults = self.rng.integers(5, self.max_number_faults)
+                self.number_faults = self._draw_fault_count(
+                    5, self.max_number_faults, min_required=2
+                )
             if self.clustering == 2:
                 # Relay ramps
                 self.fmode = "relay_ramp"
-                self.number_faults = self.rng.integers(3, 9)
+                self.number_faults = self._draw_fault_count(3, 9)
                 self.low_fault_throw = 5.0 * self.infill_factor
                 self.high_fault_throw = 15.0 * self.infill_factor
         elif self.mode == 2:
             # Horst and graben
             self.fmode = "horst_and_graben"
-            self.number_faults = self.rng.integers(3, 7)
+            self.number_faults = self._draw_fault_count(3, 7, min_required=2)
 
         self.fault_param = [
             str(self.mode) + str(self.clustering),
@@ -803,6 +852,34 @@ class Parameters:
             self.low_fault_throw,
             self.high_fault_throw,
         ]
+
+    def _draw_fault_count(self, legacy_low: int, legacy_high: int, min_required: int = 1):
+        """Draw the number of faults for the current fault mode.
+
+        Default (``fault_count_from_config`` false): exactly the legacy draw
+        ``rng.integers(legacy_low, legacy_high)`` (``legacy_high`` exclusive),
+        so RNG consumption and results are unchanged. The legacy bounds are
+        hard-coded per mode, and ``max_number_faults <= 5`` raises ValueError
+        in stair_case mode.
+
+        Opt-in (``fault_count_from_config`` true): every mode draws one value
+        uniformly from the *inclusive* range
+        ``[max(min_number_faults, min_required), max_number_faults]``; the legacy
+        bounds are ignored. Same number of RNG draws (one) per call.
+        ``min_required`` is the smallest count the fault builder supports for the
+        mode (stair_case and horst_and_graben fail with a single fault).
+        """
+        if getattr(self, "fault_count_from_config", False):
+            low = max(self.min_number_faults, min_required)
+            if low > self.max_number_faults:
+                raise ValueError(
+                    f"fault mode '{self.fmode}' needs at least {min_required} faults "
+                    f"but max_number_faults={self.max_number_faults} "
+                    "(fault_count_from_config is true). Increase max_number_faults "
+                    "to >= 2 or change the seed."
+                )
+            return self.rng.integers(low, self.max_number_faults + 1)
+        return self.rng.integers(legacy_low, legacy_high)
 
     def _get_commit_hash(self) -> str:
         """

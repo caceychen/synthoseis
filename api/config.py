@@ -42,6 +42,7 @@ class SimulationConfig(BaseModel):
     dip_factor_max: float = Field(ge=0)
     min_number_faults: int = Field(ge=0)
     max_number_faults: int = Field(ge=0)
+    fault_count_from_config: bool = False
     pad_samples: int = Field(ge=0)
     max_column_height: list[float] = Field(min_length=2, max_length=2)
     closure_types: list[Literal["simple", "faulted", "onlap"]] = Field(min_length=1)
@@ -78,6 +79,10 @@ class SimulationConfig(BaseModel):
         if self.min_number_faults > self.max_number_faults:
             raise ValueError(
                 "min_number_faults must be less than or equal to max_number_faults"
+            )
+        if self.fault_count_from_config and self.min_number_faults < 1:
+            raise ValueError(
+                "min_number_faults must be >= 1 when fault_count_from_config is true"
             )
         return self
 
