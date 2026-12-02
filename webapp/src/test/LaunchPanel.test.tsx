@@ -10,10 +10,13 @@ import { vi, describe, it, expect, beforeEach } from "vitest";
 import LaunchPanel from "../components/LaunchPanel";
 
 // Mock the API client so no real HTTP calls are made
-vi.mock("../api/client", () => ({
+vi.mock("../api/client", async (importOriginal) => ({
+  ApiError: (await importOriginal<typeof import("../api/client")>()).ApiError,
   fetchModels: vi.fn().mockResolvedValue(["rpm_example"]),
   submitRun: vi.fn().mockResolvedValue({ run_id: "test-run-123", status: "RUNNING" }),
   browseDirectory: vi.fn(),
+  validateConfig: vi.fn().mockResolvedValue({ valid: true, errors: {}, warnings: {} }),
+  fetchConfigRanges: vi.fn().mockResolvedValue({}),
 }));
 
 describe("LaunchPanel — form validation", () => {

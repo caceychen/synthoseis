@@ -7,10 +7,16 @@
  *   3. Geology  — layer / thickness / fault / closure params
  *   4. Seismic  — SNR, bandwidth
  *   5. Flags    — all boolean switches
+ *
+ * Inline validation: the config is POSTed (debounced) to /api/config/validate;
+ * per-field errors/warnings appear under the inputs and Launch is disabled
+ * while errors exist.  Input bounds come from GET /api/config/ranges.  The
+ * form is saved as a draft for the Preview tab.
  */
 import React from "react";
 import {
   Button,
+  Callout,
   Card,
   Checkbox,
   Elevation,
@@ -23,15 +29,54 @@ import {
   Tag,
   Tooltip,
 } from "@blueprintjs/core";
-import { fetchModels, submitRun, browseDirectory } from "../api/client";
+import {
+  ApiError,
+  browseDirectory,
+  fetchConfigRanges,
+  fetchModels,
+  submitRun,
+  validateConfig,
+} from "../api/client";
 import type { SimulationConfig } from "../types/simulation";
+import type { Bounds, ConfigRanges, FieldMessages } from "../types/review";
+import useDebounced from "../hooks/useDebounced";
+import { saveConfigDraft } from "./configDraft";
+
+export const VALIDATE_DEBOUNCE_MS = 400;
+
+/** Messages whose key is `key` or nested under it (`cube_shape` matches `cube_shape.2`). */
+export function messagesFor(map: FieldMessages, key: string): string[] {
+  return Object.entries(map)
+    .filter(([k]) => k === key || k.startsWith(key + "."))
+    .map(([, v]) => v);
+}
+
+/** min/max for a scalar field, or for element `idx` of a list field. */
+export function boundsFor(ranges: ConfigRanges | null, key: string, idx?: number): Partial<Bounds> {
+  const r = ranges?.[key] as Record<string, unknown> | undefined;
+  if (!r) return {};
+  if (idx !== undefined && Array.isArray(r.items)) {
+    const b = r.items[idx] as Bounds | undefined;
+    return b ? { min: b.min, max: b.max } : {};
+  }
+  if (idx !== undefined && typeof r.items_min === "number") {
+    return { min: r.items_min as number, max: r.items_max as number };
+  }
+  if (typeof r.min === "number" && typeof r.max === "number") return { min: r.min, max: r.max };
+  return {};
+}
+
+function rangeText(b: Partial<Bounds>): string | undefined {
+  return b.min !== undefined && b.max !== undefined ? `(${b.min}–${b.max})` : undefined;
+}
 
 // ---------------------------------------------------------------------------
 // Defaults (hard-coded from config/example.json)
 // ---------------------------------------------------------------------------
 
 const DEFAULT_CONFIG: SimulationConfig = {
-  project: "rpm_example",
+  // Must be a project select_rpm knows (GET /api/models).
+  project: "example",
   project_folder: "",
   work_folder: "~/synthoseis_work",
   run_id: undefined,
@@ -122,6 +167,15 @@ export default function LaunchPanel({
   // work_folder is always derived: <project_folder>/work
   const workFolder = projectFolder.trim() ? `${projectFolder.trim()}/work` : "";
   const [runId, setRunId] = React.useState("");
+  const [seed, setSeed] = React.useState<number | null>(null);
+
+  // Server-side validation + ranges
+  const [ranges, setRanges] = React.useState<ConfigRanges | null>(null);
+  const [rangesError, setRangesError] = React.useState<string | null>(null);
+  const [serverErrors, setServerErrors] = React.useState<FieldMessages>({});
+  const [serverWarnings, setServerWarnings] = React.useState<FieldMessages>({});
+  const [validationError, setValidationError] = React.useState<string | null>(null);
+  const [validating, setValidating] = React.useState(false);
 
   // Geometry
   const [cubeX, setCubeX] = React.useState(DEFAULT_CONFIG.cube_shape[0]);
@@ -271,6 +325,11 @@ export default function LaunchPanel({
       })
       .catch(() => setModels([]))
       .finally(() => setModelsLoading(false));
+    fetchConfigRanges()
+      .then((r) => setRanges(r))
+      .catch((err) =>
+        setRangesError(err instanceof Error ? err.message : String(err))
+      );
   }, []);
 
   // ---- Derived validation --------------------------------------------------
@@ -301,8 +360,109 @@ export default function LaunchPanel({
   const hasErrors =
     !!thicknessError || !!closureError || !!anglesError || !!sandFracError || !!projectFolderError;
 
+  // ---- Config object (used for validation, the Preview draft and launch) ---
+  const config: SimulationConfig = {
+    project,
+    project_folder: projectFolder,
+    work_folder: workFolder,
+    run_id: runId || undefined,
+    ...(seed !== null ? { seed } : {}),
+    cube_shape: [cubeX, cubeY, cubeZ],
+    incident_angles: incidentAngles,
+    digi,
+    infill_factor: infillFactor,
+    initial_layer_stdev: [initLayerLow, initLayerHigh],
+    thickness_min: thicknessMin,
+    thickness_max: thicknessMax,
+    seabed_min_depth: [seabedMin, seabedMax],
+    signal_to_noise_ratio_db: [snrLeft, snrMode, snrRight],
+    bandwidth_low: [bwLowLow, bwLowHigh],
+    bandwidth_high: [bwHighLow, bwHighHigh],
+    bandwidth_ord: bwOrd,
+    dip_factor_max: dipFactorMax,
+    min_number_faults: minFaults,
+    max_number_faults: maxFaults,
+    pad_samples: padSamples,
+    max_column_height: [maxColLow, maxColHigh],
+    closure_types: selectedClosureTypes,
+    min_closure_voxels_simple: minVoxelsSimple,
+    min_closure_voxels_faulted: minVoxelsFaulted,
+    min_closure_voxels_onlap: minVoxelsOnlap,
+    sand_layer_thickness: sandLayerThickness,
+    sand_layer_fraction: { min: sandFracMin, max: sandFracMax },
+    extra_qc_plots: extraQcPlots,
+    verbose,
+    partial_voxels: partialVoxels,
+    variable_shale_ng: variableShaleNg,
+    basin_floor_fans: basinFloorFans,
+    include_channels: includeChannels,
+    include_salt: includeSalt,
+    write_to_hdf: writeToHdf,
+    broadband_qc_volume: broadbandQcVolume,
+    model_qc_volumes: modelQcVolumes,
+    multiprocess_bp: multiprocessBp,
+    model_store_in_memory: modelStoreInMemory,
+    cleanup_intermediates: cleanupIntermediates,
+  };
+  const configKey = useDebounced(JSON.stringify(config), VALIDATE_DEBOUNCE_MS);
+
+  // Debounced server validation; failures are reported, never ignored.
+  React.useEffect(() => {
+    let cancelled = false;
+    const cfg = JSON.parse(configKey) as SimulationConfig;
+    saveConfigDraft(cfg);
+    setValidating(true);
+    Promise.resolve()
+      .then(() => validateConfig(cfg))
+      .then((res) => {
+        if (cancelled) return;
+        setServerErrors(res?.errors ?? {});
+        setServerWarnings(res?.warnings ?? {});
+        setValidationError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setValidationError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setValidating(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [configKey]);
+
+  /** FormGroup props showing local + server errors and server warnings for `keys`. */
+  function fieldProps(keys: string[], local?: string | null) {
+    const errs = local ? [local] : keys.flatMap((k) => messagesFor(serverErrors, k));
+    const warns = keys.flatMap((k) => messagesFor(serverWarnings, k));
+    if (errs.length === 0 && warns.length === 0) return {};
+    return {
+      intent: errs.length ? Intent.DANGER : Intent.WARNING,
+      helperText: (
+        <>
+          {errs.map((m) => (
+            <div key={m}>{m}</div>
+          ))}
+          {warns.map((m) => (
+            <div key={m} style={{ color: "#fbb360" }}>
+              ⚠ {m}
+            </div>
+          ))}
+        </>
+      ),
+    };
+  }
+  const inputIntent = (keys: string[], local?: string | null) =>
+    local || keys.some((k) => messagesFor(serverErrors, k).length > 0) ? Intent.DANGER : Intent.NONE;
+  const b = (key: string, idx?: number) => boundsFor(ranges, key, idx);
+
+  const serverErrorCount = Object.keys(serverErrors).length;
+  const blocked = hasErrors || serverErrorCount > 0;
+
   // ---- Handlers ------------------------------------------------------------
   function handleLoadDefaults() {
+    setSeed(null);
     setProject(DEFAULT_CONFIG.project);
     setProjectFolder("");
     setRunId("");
@@ -357,56 +517,17 @@ export default function LaunchPanel({
   }
 
   async function handleSubmit() {
-    if (hasErrors) return;
+    if (blocked) return;
     setSubmitting(true);
     setSubmitError(null);
-    const config: SimulationConfig = {
-      project,
-      project_folder: projectFolder,
-      work_folder: workFolder,
-      run_id: runId || undefined,
-      cube_shape: [cubeX, cubeY, cubeZ],
-      incident_angles: incidentAngles,
-      digi,
-      infill_factor: infillFactor,
-      initial_layer_stdev: [initLayerLow, initLayerHigh],
-      thickness_min: thicknessMin,
-      thickness_max: thicknessMax,
-      seabed_min_depth: [seabedMin, seabedMax],
-      signal_to_noise_ratio_db: [snrLeft, snrMode, snrRight],
-      bandwidth_low: [bwLowLow, bwLowHigh],
-      bandwidth_high: [bwHighLow, bwHighHigh],
-      bandwidth_ord: bwOrd,
-      dip_factor_max: dipFactorMax,
-      min_number_faults: minFaults,
-      max_number_faults: maxFaults,
-      pad_samples: padSamples,
-      max_column_height: [maxColLow, maxColHigh],
-      closure_types: selectedClosureTypes,
-      min_closure_voxels_simple: minVoxelsSimple,
-      min_closure_voxels_faulted: minVoxelsFaulted,
-      min_closure_voxels_onlap: minVoxelsOnlap,
-      sand_layer_thickness: sandLayerThickness,
-      sand_layer_fraction: { min: sandFracMin, max: sandFracMax },
-      extra_qc_plots: extraQcPlots,
-      verbose,
-      partial_voxels: partialVoxels,
-      variable_shale_ng: variableShaleNg,
-      basin_floor_fans: basinFloorFans,
-      include_channels: includeChannels,
-      include_salt: includeSalt,
-      write_to_hdf: writeToHdf,
-      broadband_qc_volume: broadbandQcVolume,
-      model_qc_volumes: modelQcVolumes,
-      multiprocess_bp: multiprocessBp,
-      model_store_in_memory: modelStoreInMemory,
-      cleanup_intermediates: cleanupIntermediates,
-    };
     try {
       const result = await submitRun(config);
       const nav = onNavigate ?? ((h: string) => { window.location.hash = h; });
       nav(`#/runs/${result.run_id}/logs`);
     } catch (err) {
+      if (err instanceof ApiError && Object.keys(err.fields).length > 0) {
+        setServerErrors(err.fields);
+      }
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
@@ -425,13 +546,59 @@ export default function LaunchPanel({
   }
 
   // ---- Render --------------------------------------------------------------
+  const num = (
+    key: string,
+    value: number,
+    onChange: (v: number) => void,
+    opts: { idx?: number; width?: number; step?: number; label?: string; placeholder?: string } = {}
+  ) => {
+    const bb = b(key, opts.idx);
+    const k = opts.idx !== undefined ? `${key}.${opts.idx}` : key;
+    return (
+      <NumericInput
+        value={value}
+        onValueChange={onChange}
+        min={bb.min}
+        max={bb.max}
+        stepSize={opts.step}
+        minorStepSize={opts.step && opts.step < 1 ? opts.step / 10 : undefined}
+        intent={messagesFor(serverErrors, k).length ? Intent.DANGER : Intent.NONE}
+        style={{ width: opts.width ?? 120 }}
+        placeholder={opts.placeholder}
+        aria-label={opts.label}
+      />
+    );
+  };
+  const listRange = (key: string) => {
+    const items = (ranges?.[key] as { items?: Bounds[] } | undefined)?.items;
+    return items ? `(${items.map((it) => `${it.min}–${it.max}`).join(" / ")})` : undefined;
+  };
+
+  // Warnings for keys without an input on this form would otherwise be invisible.
+  const unshownWarnings = Object.entries(serverWarnings).filter(
+    ([k]) => !SHOWN_FIELDS.some((f) => k === f || k.startsWith(f + "."))
+  );
+
   return (
     <div style={{ padding: 24, maxWidth: 900, margin: "0 auto" }}>
-      <h2 style={{ marginBottom: 16 }}>Launch Simulation</h2>
+      <h2 style={{ marginBottom: 4 }}>Launch Simulation</h2>
+      <p style={{ color: "#a7b6c2", marginTop: 0 }}>
+        Configure a run. Inputs are checked against the allowed ranges as you type; use the{" "}
+        <a href="#/preview">Preview</a> tab to check rock physics and geometry before launching.
+      </p>
+      {rangesError && (
+        <Callout intent={Intent.WARNING} icon="warning-sign" style={{ marginBottom: 12 }}>
+          Input ranges could not be loaded ({rangesError}); values are still validated by the server.
+        </Callout>
+      )}
 
       {/* ── Section 1: Output ── */}
       <SectionCard title="1 · Output">
-        <FormGroup label="Rock-physics model (project)" labelFor="project-select">
+        <FormGroup
+          label="Rock-physics model (project)"
+          labelFor="project-select"
+          {...fieldProps(["project"])}
+        >
           {modelsLoading ? (
             <Tag minimal>Loading models…</Tag>
           ) : (
@@ -447,15 +614,14 @@ export default function LaunchPanel({
           label="Project folder"
           labelFor="project-folder"
           labelInfo="(required)"
-          intent={projectFolderError ? Intent.DANGER : Intent.NONE}
-          helperText={projectFolderError ?? undefined}
+          {...fieldProps(["project_folder", "work_folder"], projectFolderError)}
         >
           <InputGroup
             id="project-folder"
             value={projectFolder}
             onChange={(e) => setProjectFolder(e.target.value)}
             placeholder="Select or paste an output folder path…"
-            intent={projectFolderError ? Intent.DANGER : Intent.NONE}
+            intent={inputIntent(["project_folder"], projectFolderError)}
             rightElement={
               <Button
                 icon="folder-open"
@@ -473,49 +639,52 @@ export default function LaunchPanel({
             }
           />
         </FormGroup>
-        <FormGroup label="Run ID (optional)" labelFor="run-id">
-          <InputGroup
-            id="run-id"
-            value={runId}
-            onChange={(e) => setRunId(e.target.value)}
-            placeholder="auto-generated"
-          />
-        </FormGroup>
+        <Row>
+          <FormGroup label="Run ID (optional)" labelFor="run-id" {...fieldProps(["run_id"])}>
+            <InputGroup
+              id="run-id"
+              value={runId}
+              onChange={(e) => setRunId(e.target.value)}
+              placeholder="auto-generated"
+            />
+          </FormGroup>
+          <FormGroup
+            label="Seed (optional)"
+            labelFor="seed-input"
+            labelInfo={
+              <Tooltip content="Leave blank and the API draws one; either way the seed is recorded and shown on the run's review page.">
+                <span style={{ borderBottom: "1px dotted #738694" }}>(blank = random)</span>
+              </Tooltip>
+            }
+            {...fieldProps(["seed"])}
+          >
+            <NumericInput
+              id="seed-input"
+              value={seed ?? ""}
+              min={0}
+              placeholder="random"
+              onValueChange={(v, str) => setSeed(str.trim() === "" || !isFinite(v) ? null : Math.floor(v))}
+              style={{ width: 140 }}
+            />
+          </FormGroup>
+        </Row>
       </SectionCard>
 
       {/* ── Section 2: Geometry ── */}
       <SectionCard title="2 · Geometry">
-        <FormGroup label="Cube shape (X / Y / Z)">
+        <FormGroup label="Cube shape (inline / crossline / time samples)" labelInfo={listRange("cube_shape")} {...fieldProps(["cube_shape"])}>
           <Row>
-            <NumericInput
-              value={cubeX}
-              onValueChange={setCubeX}
-              min={1}
-              style={{ width: 100 }}
-              placeholder="X"
-            />
-            <NumericInput
-              value={cubeY}
-              onValueChange={setCubeY}
-              min={1}
-              style={{ width: 100 }}
-              placeholder="Y"
-            />
-            <NumericInput
-              value={cubeZ}
-              onValueChange={setCubeZ}
-              min={1}
-              style={{ width: 100 }}
-              placeholder="Z"
-            />
+            {num("cube_shape", cubeX, setCubeX, { idx: 0, width: 100, placeholder: "X", label: "Cube inlines" })}
+            {num("cube_shape", cubeY, setCubeY, { idx: 1, width: 100, placeholder: "Y", label: "Cube crosslines" })}
+            {num("cube_shape", cubeZ, setCubeZ, { idx: 2, width: 100, placeholder: "Z", label: "Cube time samples" })}
           </Row>
         </FormGroup>
 
         <FormGroup
           label="Incident angles (press Enter to add)"
           labelFor="angle-input"
-          helperText={anglesError ?? undefined}
-          intent={anglesError ? Intent.DANGER : Intent.NONE}
+          labelInfo="(degrees, 1–5 angles)"
+          {...fieldProps(["incident_angles"], anglesError)}
         >
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
             {incidentAngles.map((a) => (
@@ -524,7 +693,7 @@ export default function LaunchPanel({
                 onRemove={() =>
                   setIncidentAngles(incidentAngles.filter((x) => x !== a))
                 }
-                intent={anglesError ? Intent.DANGER : Intent.NONE}
+                intent={inputIntent(["incident_angles"], anglesError)}
               >
                 {a}°
               </Tag>
@@ -541,177 +710,117 @@ export default function LaunchPanel({
         </FormGroup>
 
         <Row>
-          <FormGroup label="Digitisation (digi)">
-            <NumericInput
-              value={digi}
-              onValueChange={setDigi}
-              min={1}
-              style={{ width: 120 }}
-            />
+          <FormGroup label="Sample interval (digi, ms)" labelInfo={rangeText(b("digi"))} {...fieldProps(["digi"])}>
+            {num("digi", digi, setDigi)}
           </FormGroup>
-          <FormGroup label="Infill factor">
-            <NumericInput
-              value={infillFactor}
-              onValueChange={setInfillFactor}
-              min={1}
-              style={{ width: 120 }}
-            />
+          <FormGroup label="Infill factor" labelInfo={rangeText(b("infill_factor"))} {...fieldProps(["infill_factor"])}>
+            {num("infill_factor", infillFactor, setInfillFactor)}
           </FormGroup>
-          <FormGroup label="Pad samples">
-            <NumericInput
-              value={padSamples}
-              onValueChange={setPadSamples}
-              min={0}
-              style={{ width: 120 }}
-            />
+          <FormGroup label="Pad samples" labelInfo={rangeText(b("pad_samples"))} {...fieldProps(["pad_samples"])}>
+            {num("pad_samples", padSamples, setPadSamples)}
           </FormGroup>
         </Row>
       </SectionCard>
 
       {/* ── Section 3: Geology ── */}
       <SectionCard title="3 · Geology">
-        <Row>
-          <FormGroup label="Initial layer stdev (Low)">
-            <NumericInput
-              value={initLayerLow}
-              onValueChange={setInitLayerLow}
-              min={0}
-              stepSize={0.1}
-              style={{ width: 120 }}
-            />
-          </FormGroup>
-          <FormGroup label="Initial layer stdev (High)">
-            <NumericInput
-              value={initLayerHigh}
-              onValueChange={setInitLayerHigh}
-              min={0}
-              stepSize={0.1}
-              style={{ width: 120 }}
-            />
-          </FormGroup>
-        </Row>
+        <FormGroup label="Initial layer stdev (low / high)" labelInfo={listRange("initial_layer_stdev")} {...fieldProps(["initial_layer_stdev"])}>
+          <Row>
+            {num("initial_layer_stdev", initLayerLow, setInitLayerLow, { idx: 0, step: 0.1, label: "Initial layer stdev low" })}
+            {num("initial_layer_stdev", initLayerHigh, setInitLayerHigh, { idx: 1, step: 0.1, label: "Initial layer stdev high" })}
+          </Row>
+        </FormGroup>
 
         <Row>
           <FormGroup
             label="Thickness min"
-            helperText={thicknessError ?? undefined}
-            intent={thicknessError ? Intent.DANGER : Intent.NONE}
+            labelInfo={rangeText(b("thickness_min"))}
+            {...fieldProps(["thickness_min"], thicknessError)}
           >
             <NumericInput
               value={thicknessMin}
               onValueChange={setThicknessMin}
-              min={1}
-              intent={thicknessError ? Intent.DANGER : Intent.NONE}
+              {...b("thickness_min")}
+              intent={inputIntent(["thickness_min"], thicknessError)}
               style={{ width: 120 }}
             />
           </FormGroup>
-          <FormGroup label="Thickness max">
+          <FormGroup label="Thickness max" labelInfo={rangeText(b("thickness_max"))} {...fieldProps(["thickness_max"])}>
             <NumericInput
               value={thicknessMax}
               onValueChange={setThicknessMax}
-              min={1}
-              intent={thicknessError ? Intent.DANGER : Intent.NONE}
+              {...b("thickness_max")}
+              intent={inputIntent(["thickness_max"], thicknessError)}
               style={{ width: 120 }}
             />
           </FormGroup>
         </Row>
 
         <Row>
-          <FormGroup label="Seabed depth min">
-            <NumericInput
-              value={seabedMin}
-              onValueChange={setSeabedMin}
-              style={{ width: 120 }}
-            />
+          <FormGroup label="Seabed depth (min / max)" labelInfo={listRange("seabed_min_depth")} {...fieldProps(["seabed_min_depth"])}>
+            <Row>
+              {num("seabed_min_depth", seabedMin, setSeabedMin, { idx: 0, label: "Seabed depth min" })}
+              {num("seabed_min_depth", seabedMax, setSeabedMax, { idx: 1, label: "Seabed depth max" })}
+            </Row>
           </FormGroup>
-          <FormGroup label="Seabed depth max">
-            <NumericInput
-              value={seabedMax}
-              onValueChange={setSeabedMax}
-              style={{ width: 120 }}
-            />
-          </FormGroup>
-          <FormGroup label="Dip factor max">
-            <NumericInput
-              value={dipFactorMax}
-              onValueChange={setDipFactorMax}
-              min={0}
-              stepSize={0.1}
-              style={{ width: 120 }}
-            />
+          <FormGroup label="Dip factor max" labelInfo={rangeText(b("dip_factor_max"))} {...fieldProps(["dip_factor_max"])}>
+            {num("dip_factor_max", dipFactorMax, setDipFactorMax, { step: 0.1 })}
           </FormGroup>
         </Row>
 
-        <Row>
-          <FormGroup label="Min faults">
-            <NumericInput
-              value={minFaults}
-              onValueChange={setMinFaults}
-              min={0}
-              style={{ width: 100 }}
-            />
-          </FormGroup>
-          <FormGroup label="Max faults">
-            <NumericInput
-              value={maxFaults}
-              onValueChange={setMaxFaults}
-              min={0}
-              style={{ width: 100 }}
-            />
-          </FormGroup>
-        </Row>
+        <FormGroup
+          label="Number of faults (min / max)"
+          labelInfo={
+            <Tooltip content="Legacy draw: rng.integers(min, max) excludes max, so at most max − 1 faults are drawn in random mode.">
+              <span style={{ borderBottom: "1px dotted #738694" }}>
+                {`(${rangeText(b("min_number_faults")) ?? ""} / ${rangeText(b("max_number_faults")) ?? ""}; max is exclusive)`}
+              </span>
+            </Tooltip>
+          }
+          {...fieldProps(["min_number_faults", "max_number_faults"])}
+        >
+          <Row>
+            {num("min_number_faults", minFaults, setMinFaults, { width: 100, label: "Min faults" })}
+            {num("max_number_faults", maxFaults, setMaxFaults, { width: 100, label: "Max faults" })}
+          </Row>
+        </FormGroup>
+
+        <FormGroup label="Max column height (low / high, m)" labelInfo={listRange("max_column_height")} {...fieldProps(["max_column_height"])}>
+          <Row>
+            {num("max_column_height", maxColLow, setMaxColLow, { idx: 0, step: 10, width: 130, label: "Max column height low" })}
+            {num("max_column_height", maxColHigh, setMaxColHigh, { idx: 1, step: 10, width: 130, label: "Max column height high" })}
+          </Row>
+        </FormGroup>
 
         <Row>
-          <FormGroup label="Max column height (Low)">
-            <NumericInput
-              value={maxColLow}
-              onValueChange={setMaxColLow}
-              stepSize={10}
-              style={{ width: 130 }}
-            />
-          </FormGroup>
-          <FormGroup label="Max column height (High)">
-            <NumericInput
-              value={maxColHigh}
-              onValueChange={setMaxColHigh}
-              stepSize={10}
-              style={{ width: 130 }}
-            />
-          </FormGroup>
-        </Row>
-
-        <Row>
-          <FormGroup label="Sand layer thickness">
-            <NumericInput
-              value={sandLayerThickness}
-              onValueChange={setSandLayerThickness}
-              min={1}
-              style={{ width: 130 }}
-            />
+          <FormGroup label="Sand layer thickness" labelInfo={rangeText(b("sand_layer_thickness"))} {...fieldProps(["sand_layer_thickness"])}>
+            {num("sand_layer_thickness", sandLayerThickness, setSandLayerThickness, { width: 130 })}
           </FormGroup>
           <FormGroup
             label="Sand fraction min"
-            helperText={sandFracError ?? undefined}
-            intent={sandFracError ? Intent.DANGER : Intent.NONE}
+            labelInfo="(0.01–1)"
+            {...fieldProps(["sand_layer_fraction.min"], sandFracError)}
           >
             <NumericInput
               value={sandFracMin}
               onValueChange={setSandFracMin}
               min={0.01}
-              max={0.99}
+              max={1}
               stepSize={0.01}
-              intent={sandFracError ? Intent.DANGER : Intent.NONE}
+              minorStepSize={0.001}
+              intent={inputIntent(["sand_layer_fraction.min"], sandFracError)}
               style={{ width: 130 }}
             />
           </FormGroup>
-          <FormGroup label="Sand fraction max">
+          <FormGroup label="Sand fraction max" labelInfo="(0.01–1)" {...fieldProps(["sand_layer_fraction.max"])}>
             <NumericInput
               value={sandFracMax}
               onValueChange={setSandFracMax}
               min={0.01}
-              max={0.99}
+              max={1}
               stepSize={0.01}
-              intent={sandFracError ? Intent.DANGER : Intent.NONE}
+              minorStepSize={0.001}
+              intent={inputIntent(["sand_layer_fraction.max"], sandFracError)}
               style={{ width: 130 }}
             />
           </FormGroup>
@@ -719,8 +828,7 @@ export default function LaunchPanel({
 
         <FormGroup
           label="Closure types"
-          helperText={closureError ?? undefined}
-          intent={closureError ? Intent.DANGER : Intent.NONE}
+          {...fieldProps(["closure_types"], closureError)}
         >
           <Row>
             <Checkbox
@@ -748,105 +856,46 @@ export default function LaunchPanel({
         </FormGroup>
 
         <Row>
-          <FormGroup label="Min voxels (simple)">
-            <NumericInput
-              value={minVoxelsSimple}
-              onValueChange={setMinVoxelsSimple}
-              min={1}
-              style={{ width: 130 }}
-            />
+          <FormGroup label="Min voxels (simple)" labelInfo={rangeText(b("min_closure_voxels_simple"))} {...fieldProps(["min_closure_voxels_simple"])}>
+            {num("min_closure_voxels_simple", minVoxelsSimple, setMinVoxelsSimple, { width: 130 })}
           </FormGroup>
-          <FormGroup label="Min voxels (faulted)">
-            <NumericInput
-              value={minVoxelsFaulted}
-              onValueChange={setMinVoxelsFaulted}
-              min={1}
-              style={{ width: 130 }}
-            />
+          <FormGroup label="Min voxels (faulted)" labelInfo={rangeText(b("min_closure_voxels_faulted"))} {...fieldProps(["min_closure_voxels_faulted"])}>
+            {num("min_closure_voxels_faulted", minVoxelsFaulted, setMinVoxelsFaulted, { width: 130 })}
           </FormGroup>
-          <FormGroup label="Min voxels (onlap)">
-            <NumericInput
-              value={minVoxelsOnlap}
-              onValueChange={setMinVoxelsOnlap}
-              min={1}
-              style={{ width: 130 }}
-            />
+          <FormGroup label="Min voxels (onlap)" labelInfo={rangeText(b("min_closure_voxels_onlap"))} {...fieldProps(["min_closure_voxels_onlap"])}>
+            {num("min_closure_voxels_onlap", minVoxelsOnlap, setMinVoxelsOnlap, { width: 130 })}
           </FormGroup>
         </Row>
       </SectionCard>
 
       {/* ── Section 4: Seismic ── */}
       <SectionCard title="4 · Seismic">
-        <FormGroup label="Signal-to-noise ratio dB (Left / Mode / Right)">
+        <FormGroup label="Signal-to-noise ratio, dB (min / mode / max)" labelInfo={listRange("signal_to_noise_ratio_db")} {...fieldProps(["signal_to_noise_ratio_db"])}>
           <Row>
-            <NumericInput
-              value={snrLeft}
-              onValueChange={setSnrLeft}
-              stepSize={0.5}
-              style={{ width: 120 }}
-              placeholder="Left"
-            />
-            <NumericInput
-              value={snrMode}
-              onValueChange={setSnrMode}
-              stepSize={0.5}
-              style={{ width: 120 }}
-              placeholder="Mode"
-            />
-            <NumericInput
-              value={snrRight}
-              onValueChange={setSnrRight}
-              stepSize={0.5}
-              style={{ width: 120 }}
-              placeholder="Right"
-            />
+            {num("signal_to_noise_ratio_db", snrLeft, setSnrLeft, { idx: 0, step: 0.5, placeholder: "Left", label: "SNR min" })}
+            {num("signal_to_noise_ratio_db", snrMode, setSnrMode, { idx: 1, step: 0.5, placeholder: "Mode", label: "SNR mode" })}
+            {num("signal_to_noise_ratio_db", snrRight, setSnrRight, { idx: 2, step: 0.5, placeholder: "Right", label: "SNR max" })}
           </Row>
         </FormGroup>
 
         <Row>
-          <FormGroup label="Bandwidth low (Low / High)">
+          <FormGroup label="Low-cut range (Hz)" labelInfo={listRange("bandwidth_low")} {...fieldProps(["bandwidth_low"])}>
             <Row>
-              <NumericInput
-                value={bwLowLow}
-                onValueChange={setBwLowLow}
-                stepSize={0.5}
-                style={{ width: 100 }}
-              />
-              <NumericInput
-                value={bwLowHigh}
-                onValueChange={setBwLowHigh}
-                stepSize={0.5}
-                style={{ width: 100 }}
-              />
+              {num("bandwidth_low", bwLowLow, setBwLowLow, { idx: 0, step: 0.5, width: 100, label: "Low-cut min" })}
+              {num("bandwidth_low", bwLowHigh, setBwLowHigh, { idx: 1, step: 0.5, width: 100, label: "Low-cut max" })}
             </Row>
           </FormGroup>
-          <FormGroup label="Bandwidth high (Low / High)">
+          <FormGroup label="High-cut range (Hz)" labelInfo={listRange("bandwidth_high")} {...fieldProps(["bandwidth_high"])}>
             <Row>
-              <NumericInput
-                value={bwHighLow}
-                onValueChange={setBwHighLow}
-                stepSize={0.5}
-                style={{ width: 100 }}
-              />
-              <NumericInput
-                value={bwHighHigh}
-                onValueChange={setBwHighHigh}
-                stepSize={0.5}
-                style={{ width: 100 }}
-              />
+              {num("bandwidth_high", bwHighLow, setBwHighLow, { idx: 0, step: 0.5, width: 100, label: "High-cut min" })}
+              {num("bandwidth_high", bwHighHigh, setBwHighHigh, { idx: 1, step: 0.5, width: 100, label: "High-cut max" })}
             </Row>
           </FormGroup>
-          <FormGroup label="Bandwidth order">
-            <NumericInput
-              value={bwOrd}
-              onValueChange={setBwOrd}
-              min={1}
-              style={{ width: 100 }}
-            />
+          <FormGroup label="Bandwidth order" labelInfo={rangeText(b("bandwidth_ord"))} {...fieldProps(["bandwidth_ord"])}>
+            {num("bandwidth_ord", bwOrd, setBwOrd, { width: 100 })}
           </FormGroup>
         </Row>
       </SectionCard>
-
       {/* ── Section 5: Flags ── */}
       <SectionCard title="5 · Flags">
         <div
@@ -927,21 +976,55 @@ export default function LaunchPanel({
         </div>
       </SectionCard>
 
-      {/* ── Action buttons ── */}
-      <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+      {/* ── Validation summary + actions ── */}
+      {validationError && (
+        <Callout intent={Intent.WARNING} icon="warning-sign" style={{ marginBottom: 12 }} title="Live validation unavailable">
+          {validationError}. The server re-checks the config when you launch.
+        </Callout>
+      )}
+      {serverErrorCount > 0 && (
+        <Callout intent={Intent.DANGER} icon="error" style={{ marginBottom: 12 }} title={`${serverErrorCount} problem${serverErrorCount === 1 ? "" : "s"} to fix before launching`}>
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {Object.entries(serverErrors).map(([k, m]) => (
+              <li key={k}>
+                {k !== "_" && <code>{k}</code>} {m}
+              </li>
+            ))}
+          </ul>
+        </Callout>
+      )}
+      {unshownWarnings.length > 0 && (
+        <Callout intent={Intent.WARNING} icon="warning-sign" style={{ marginBottom: 12 }} title="Warnings (launch allowed)">
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {unshownWarnings.map(([k, m]) => (
+              <li key={k}>
+                <code>{k}</code> {m}
+              </li>
+            ))}
+          </ul>
+        </Callout>
+      )}
+      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
         <Button icon="reset" onClick={handleLoadDefaults} disabled={submitting}>
           Load defaults
         </Button>
-        <Button
-          intent={Intent.SUCCESS}
-          icon="play"
-          large
-          loading={submitting}
-          disabled={hasErrors}
-          onClick={handleSubmit}
+        <Tooltip
+          content={blocked ? "Fix the errors above first" : "Launch the simulation"}
+          disabled={!blocked}
         >
-          Run simulation
-        </Button>
+          <Button
+            intent={Intent.SUCCESS}
+            icon="play"
+            large
+            loading={submitting}
+            disabled={blocked}
+            onClick={handleSubmit}
+          >
+            Run simulation
+          </Button>
+        </Tooltip>
+        {validating && <Tag minimal icon="refresh">Validating…</Tag>}
+        {!validating && !validationError && !blocked && <Tag minimal intent={Intent.SUCCESS} icon="tick">Config valid</Tag>}
         {submitError && (
           <Tag intent={Intent.DANGER} minimal>
             {submitError}
@@ -951,3 +1034,12 @@ export default function LaunchPanel({
     </div>
   );
 }
+
+/** Config keys that have an input on this form (others are listed in the summary only). */
+const SHOWN_FIELDS = [
+  "project", "project_folder", "work_folder", "run_id", "seed", "cube_shape", "incident_angles", "digi",
+  "infill_factor", "pad_samples", "initial_layer_stdev", "thickness_min", "thickness_max", "seabed_min_depth",
+  "dip_factor_max", "min_number_faults", "max_number_faults", "max_column_height", "sand_layer_thickness",
+  "sand_layer_fraction", "closure_types", "min_closure_voxels_simple", "min_closure_voxels_faulted",
+  "min_closure_voxels_onlap", "signal_to_noise_ratio_db", "bandwidth_low", "bandwidth_high", "bandwidth_ord",
+];
