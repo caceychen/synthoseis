@@ -19,9 +19,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from api.run_folders import find_run_dir
+
 # Sub-directory -> group name (same convention as scripts/generate_manifest.py).
 SUBDIR_GROUP = {"seismic": "Seismic", "geology": "Geology", "horizons": "Horizons", "closures": "Closures"}
-_RUN_FOLDER_RE = re.compile(r"^seismic__(\d{8}|\d{4}_\d{4})_(.+)$")
 _STAMP_RE = re.compile(r"_\d{4}_\d{4}(?=\.zarr$)")
 
 #: Config keys that identify *where* a run lives, not how it was parameterised.
@@ -41,17 +42,15 @@ REALISED_KEYS = (
 # --------------------------------------------------------------------------- #
 
 def run_dir_for(run: dict) -> Path | None:
-    """The ``seismic__*_<run_id>`` folder of a run, or ``None`` if it does not exist (yet)."""
+    """The ``seismic__<stamp>_<run_id>`` folder of a run, or ``None`` if it does not exist (yet).
+
+    Matched exactly (see :mod:`api.run_folders`): run ``test`` never resolves to
+    ``seismic__0510_1200_my_test``.
+    """
     raw = run.get("output_folder")
     if not raw:
         return None
-    base = Path(raw).expanduser()
-    if not base.is_dir():
-        return None
-    if _RUN_FOLDER_RE.match(base.name):
-        return base
-    matches = sorted(base.glob(f"seismic__*_{run['run_id']}"), key=lambda p: p.stat().st_mtime)
-    return matches[-1] if matches else None
+    return find_run_dir(raw, run["run_id"])
 
 
 def array_key(store_rel_path: str) -> str:

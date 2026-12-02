@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator
 
+from api.run_folders import find_run_dir
+
 # DB_PATH is module-level so tests can monkeypatch it.
 DB_PATH: Path = Path(__file__).parent.parent / "runs.db"
 
@@ -271,14 +273,13 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
     # Resolve the actual seismic__ subfolder created by Parameters.py.
     # Parameters.py names it  seismic__{MMDD}_{HHMM}_{run_id}  but we don't
     # know the datestamp ahead of time, so we scan now that the run is done.
+    # Matched exactly (not a ``seismic__*_<id>`` glob): ``*`` also matches underscores, so
+    # run ``test`` would otherwise claim ``seismic__0510_1200_my_test``.
     resolved_folder = _output_folder  # fallback to project root
     if _project_folder and run_id:
-        import glob as _glob
-        pattern = str(Path(_project_folder) / f"seismic__*_{run_id}")
-        matches = _glob.glob(pattern)
-        if matches:
-            # Pick the most recently modified match in case of duplicates
-            resolved_folder = max(matches, key=lambda p: Path(p).stat().st_mtime)
+        found = find_run_dir(_project_folder, run_id)
+        if found is not None:
+            resolved_folder = str(found)
 
     _update_status(
         run_id, final_status, output_folder=resolved_folder,
