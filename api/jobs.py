@@ -98,6 +98,8 @@ class Job:
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:  # already reaped: its pid (= group id) may be reused
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -267,6 +269,11 @@ class JobManager:
             return
         try:
             self._execute(job, argv)
+        except Exception as exc:  # never leave a job non-terminal: it would hold a queue slot forever
+            if job._proc is not None:
+                _kill_group(job._proc)
+            if job.status not in TERMINAL:
+                self._finish(job, FAILED, f"Job runner error: {type(exc).__name__}: {exc}")
         finally:
             with self._cond:
                 self._running -= 1
