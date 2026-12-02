@@ -181,3 +181,74 @@ describe("RunsPanel", () => {
     vi.useRealTimers();
   });
 });
+
+describe("RunsPanel — status and errors", () => {
+  const failed: RunRecord = {
+    run_id: "run-bad",
+    status: "FAILED",
+    // GET /api/runs returns the launch config as a JSON string
+    config_json: JSON.stringify({ seed: 43 }),
+    started_at: "2026-12-01T21:50:00",
+    ended_at: "2026-12-01T21:51:00",
+    output_folder: "/tmp/out",
+    exit_code: 1,
+    error_tail:
+      "Process exited with code 1\nTraceback (most recent call last):\n  File main.py\nValueError: zero-size array to reduction operation minimum",
+  };
+
+  afterEach(() => vi.clearAllMocks());
+
+  it("shows exit code and the exception line of a failed run, with an expandable log", async () => {
+    mockListRuns.mockResolvedValue([failed]);
+    await act(async () => {
+      render(<RunsPanel />);
+    });
+    expect(await screen.findByText("exit 1")).toBeInTheDocument();
+    expect(screen.getByText(/ValueError: zero-size array to reduction operation minimum/)).toBeInTheDocument();
+    expect(screen.getByText("seed 43")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Error log for run-bad")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /show error log/i }));
+    expect(screen.getByLabelText("Error log for run-bad")).toHaveTextContent("Traceback (most recent call last)");
+  });
+
+  it("says so when a failed run captured no output", async () => {
+    mockListRuns.mockResolvedValue([{ ...failed, error_tail: null }]);
+    await act(async () => {
+      render(<RunsPanel />);
+    });
+    expect(await screen.findByText(/no error output was captured/i)).toBeInTheDocument();
+  });
+
+  it("offers a Review link for every run", async () => {
+    mockListRuns.mockResolvedValue(mockRuns);
+    await act(async () => {
+      render(<RunsPanel />);
+    });
+    const review = await screen.findAllByRole("button", { name: /^review$/i });
+    expect(review).toHaveLength(mockRuns.length);
+    expect(review[0].closest("a")).toHaveAttribute("href", "#/runs/run-001/review");
+  });
+
+  it("compares two selected runs", async () => {
+    mockListRuns.mockResolvedValue(mockRuns);
+    await act(async () => {
+      render(<RunsPanel />);
+    });
+    const compare = await screen.findByRole("button", { name: /compare selected \(0\/2\)/i });
+    expect(compare).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(screen.getByRole("checkbox", { name: /select run-002/i }));
+    await userEvent.click(screen.getByRole("checkbox", { name: /select run-003/i }));
+    const ready = screen.getByRole("button", { name: /compare selected \(2\/2\)/i });
+    expect(ready.closest("a")).toHaveAttribute("href", "#/compare?a=run-002&b=run-003");
+  });
+
+  it("shows cancel failures inline instead of an alert", async () => {
+    mockListRuns.mockResolvedValue(mockRuns);
+    mockDeleteRun.mockRejectedValueOnce(new Error("DELETE /api/runs/run-001: 500"));
+    await act(async () => {
+      render(<RunsPanel />);
+    });
+    await userEvent.click(await screen.findByRole("button", { name: /cancel/i }));
+    expect(await screen.findByText(/Failed to cancel run run-001/)).toBeInTheDocument();
+  });
+});

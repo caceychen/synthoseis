@@ -30,7 +30,7 @@ const MOCK_MANIFEST: ManifestEntry[] = [
 // ---------------------------------------------------------------------------
 
 function mockFetchOk(body: unknown) {
-  vi.spyOn(global, "fetch").mockResolvedValueOnce({
+  vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
     ok: true,
     status: 200,
     json: () => Promise.resolve(body),
@@ -38,7 +38,7 @@ function mockFetchOk(body: unknown) {
 }
 
 function mockFetchError(status: number, statusText = "Error") {
-  vi.spyOn(global, "fetch").mockResolvedValueOnce({
+  vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
     ok: false,
     status,
     statusText,
@@ -47,7 +47,7 @@ function mockFetchError(status: number, statusText = "Error") {
 }
 
 function mockFetchNetworkFailure() {
-  vi.spyOn(global, "fetch").mockRejectedValueOnce(new Error("Network failure"));
+  vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new Error("Network failure"));
 }
 
 // ---------------------------------------------------------------------------
@@ -103,7 +103,7 @@ describe("useManifest", () => {
   it("does not update state after the component has unmounted (cancellation)", async () => {
     // Use a deferred promise so we can unmount before the fetch resolves
     let resolveFetch!: (v: Response) => void;
-    vi.spyOn(global, "fetch").mockReturnValueOnce(
+    vi.spyOn(globalThis, "fetch").mockReturnValueOnce(
       new Promise<Response>((res) => {
         resolveFetch = res;
       })

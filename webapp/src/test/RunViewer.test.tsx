@@ -83,7 +83,10 @@ const ENTRY: ManifestEntry = {
 // ---------------------------------------------------------------------------
 
 describe("RunViewer", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
 
   it("shows a spinner while manifest is loading", () => {
     mockUseManifest.mockReturnValue({ data: null, loading: true, error: null });
@@ -108,9 +111,9 @@ describe("RunViewer", () => {
       error: null,
     });
     render(<RunViewer folderId="nonexistent-folder" />);
-    // Falls back to first entry, not "not found" — test the real fallback
-    // RunViewer falls back to manifest[0] on unknown folderId
-    expect(screen.getByText("abc-123")).toBeInTheDocument();
+    // Matches on exact folder or folderId.endsWith(run_id); no fallback to manifest[0]
+    expect(screen.getByText("Run not found")).toBeInTheDocument();
+    expect(screen.queryByText("abc-123")).not.toBeInTheDocument();
   });
 
   it("renders the run_id and folder in the header", () => {
@@ -135,7 +138,7 @@ describe("RunViewer", () => {
     expect(sv).toHaveAttribute("data-volume", "near");
   });
 
-  it("sets colormap to RdBu for Seismic volumes by default", () => {
+  it("uses the seismics colormap by default", () => {
     mockUseManifest.mockReturnValue({
       data: [ENTRY],
       loading: false,
@@ -144,7 +147,21 @@ describe("RunViewer", () => {
     render(<RunViewer folderId={ENTRY.folder} />);
     expect(screen.getByTestId("slice-viewer")).toHaveAttribute(
       "data-colormap",
-      "RdBu"
+      "seismics"
+    );
+  });
+
+  it("uses the colormap stored in localStorage when present", () => {
+    localStorage.setItem("synthoseis_colormap", "Viridis");
+    mockUseManifest.mockReturnValue({
+      data: [ENTRY],
+      loading: false,
+      error: null,
+    });
+    render(<RunViewer folderId={ENTRY.folder} />);
+    expect(screen.getByTestId("slice-viewer")).toHaveAttribute(
+      "data-colormap",
+      "Viridis"
     );
   });
 

@@ -12,14 +12,20 @@ import RunViewer from "./components/RunViewer";
 import LaunchPanel from "./components/LaunchPanel";
 import RunsPanel from "./components/RunsPanel";
 import LogViewer from "./components/LogViewer";
+import RunReview from "./components/RunReview";
+import RunCompare from "./components/RunCompare";
+import PreviewPanel from "./components/PreviewPanel";
 
 /**
  * Hash-based router:
  *   #/                       → ProjectDashboard
  *   #/run/:folderId          → RunViewer
- *   #/launch                 → LaunchPanel
+ *   #/launch                 → LaunchPanel (configure + launch)
+ *   #/preview                → PreviewPanel (physics + geometry preview)
  *   #/runs                   → RunsPanel
  *   #/runs/:runId/logs       → LogViewer
+ *   #/runs/:runId/review     → RunReview
+ *   #/compare[?a=&b=]        → RunCompare
  */
 function App(): React.ReactElement {
   const [hash, setHash] = React.useState(window.location.hash);
@@ -32,6 +38,10 @@ function App(): React.ReactElement {
 
   // Parse #/runs/:runId/logs
   const logsMatch = hash.match(/^#\/runs\/([^/]+)\/logs$/);
+  // Parse #/runs/:runId/review
+  const reviewMatch = hash.match(/^#\/runs\/([^/]+)\/review$/);
+  // Parse #/compare?a=..&b=..
+  const compareMatch = hash.match(/^#\/compare(?:\?(.*))?$/);
   // Parse #/run/:folderId (original viewer route)
   const runMatch = hash.match(/^#\/run\/(.+)$/);
 
@@ -39,6 +49,16 @@ function App(): React.ReactElement {
     if (logsMatch) {
       const runId = decodeURIComponent(logsMatch[1]);
       return <LogViewer runId={runId} />;
+    }
+    if (reviewMatch) {
+      return <RunReview runId={decodeURIComponent(reviewMatch[1])} />;
+    }
+    if (compareMatch) {
+      const q = new URLSearchParams(compareMatch[1] ?? "");
+      return <RunCompare initialA={q.get("a") ?? ""} initialB={q.get("b") ?? ""} />;
+    }
+    if (hash === "#/preview") {
+      return <PreviewPanel />;
     }
     if (hash === "#/launch") {
       return <LaunchPanel />;
@@ -68,8 +88,14 @@ function App(): React.ReactElement {
           <AnchorButton href="#/runs" minimal icon="history">
             Runs
           </AnchorButton>
-          <AnchorButton href="#/launch" minimal icon="play">
-            Launch
+          <AnchorButton href="#/compare" minimal icon="comparison">
+            Compare
+          </AnchorButton>
+          <AnchorButton href="#/preview" minimal icon="predictive-analysis">
+            Preview
+          </AnchorButton>
+          <AnchorButton href="#/launch" minimal icon="settings">
+            Configure &amp; Launch
           </AnchorButton>
         </NavbarGroup>
       </Navbar>

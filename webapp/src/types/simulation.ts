@@ -14,6 +14,8 @@ export interface SimulationConfig {
   project_folder: string;
   work_folder: string;
   run_id?: string;
+  /** Optional RNG seed; if omitted the API draws one and records it. */
+  seed?: number;
   cube_shape: [number, number, number];
   incident_angles: number[];
   digi: number;
@@ -55,8 +57,16 @@ export interface SimulationConfig {
 export interface RunRecord {
   run_id: string;
   status: RunStatus;
-  config: SimulationConfig;
+  /** Launch config.  GET /api/runs actually returns it as the `config_json` string. */
+  config?: SimulationConfig;
+  config_json?: string;
+  /** SQLite `datetime('now')`: UTC without a zone, e.g. "2026-12-02 03:53:08". */
   started_at: string;
   ended_at: string | null;
   output_folder: string | null;
+  /** Process exit code once finished (null while running / unknown). */
+  exit_code?: number | null;
+  /** FAILED runs: exit code + last log lines, "Cancelled by user", or a spawn error. */
+  error_tail?: string | null;
+  log_path?: string | null;
 }

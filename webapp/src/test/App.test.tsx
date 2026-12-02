@@ -29,6 +29,18 @@ vi.mock("../components/LogViewer", () => ({
   ),
 }));
 
+vi.mock("../components/RunReview", () => ({
+  default: ({ runId }: { runId: string }) => <div data-testid="run-review" data-run-id={runId} />,
+}));
+vi.mock("../components/RunCompare", () => ({
+  default: ({ initialA, initialB }: { initialA: string; initialB: string }) => (
+    <div data-testid="run-compare" data-a={initialA} data-b={initialB} />
+  ),
+}));
+vi.mock("../components/PreviewPanel", () => ({
+  default: () => <div data-testid="preview-panel" />,
+}));
+
 import App from "../App";
 
 describe("App — hash-based router", () => {
@@ -101,5 +113,38 @@ describe("App — hash-based router", () => {
     expect(viewer.closest("a")).toHaveAttribute("href", "#/");
     expect(runs.closest("a")).toHaveAttribute("href", "#/runs");
     expect(launch.closest("a")).toHaveAttribute("href", "#/launch");
+  });
+
+  it("renders RunReview for #/runs/:runId/review", () => {
+    window.location.hash = "#/runs/run%20a/review";
+    render(<App />);
+    expect(screen.getByTestId("run-review")).toHaveAttribute("data-run-id", "run a");
+  });
+
+  it("renders RunCompare for #/compare with optional a/b", () => {
+    window.location.hash = "#/compare?a=r1&b=r2";
+    render(<App />);
+    const cmp = screen.getByTestId("run-compare");
+    expect(cmp).toHaveAttribute("data-a", "r1");
+    expect(cmp).toHaveAttribute("data-b", "r2");
+  });
+
+  it("renders RunCompare with no runs for bare #/compare", () => {
+    window.location.hash = "#/compare";
+    render(<App />);
+    expect(screen.getByTestId("run-compare")).toHaveAttribute("data-a", "");
+  });
+
+  it("renders PreviewPanel for #/preview", () => {
+    window.location.hash = "#/preview";
+    render(<App />);
+    expect(screen.getByTestId("preview-panel")).toBeInTheDocument();
+  });
+
+  it("has Compare and Preview nav links", () => {
+    window.location.hash = "";
+    render(<App />);
+    expect(screen.getByRole("button", { name: /^compare$/i }).closest("a")).toHaveAttribute("href", "#/compare");
+    expect(screen.getByRole("button", { name: /^preview$/i }).closest("a")).toHaveAttribute("href", "#/preview");
   });
 });

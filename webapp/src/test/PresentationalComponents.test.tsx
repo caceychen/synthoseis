@@ -49,37 +49,52 @@ const MOCK_ENTRY: ManifestEntry = {
 // ---------------------------------------------------------------------------
 
 describe("ColormapSelector", () => {
-  it("renders the currently selected colormap", () => {
-    render(<ColormapSelector value="RdBu" onChange={() => {}} />);
-    const select = screen.getByRole("combobox") as HTMLSelectElement;
-    expect(select.value).toBe("RdBu");
+  const renderSelector = (
+    props: Partial<React.ComponentProps<typeof ColormapSelector>> = {}
+  ) =>
+    render(
+      <ColormapSelector
+        value="RdBu"
+        onChange={() => {}}
+        reversed={false}
+        onReverseChange={() => {}}
+        {...props}
+      />
+    );
+
+  it("renders the currently selected colormap on the trigger button", () => {
+    renderSelector();
+    expect(screen.getByRole("button")).toHaveTextContent("RdBu");
   });
 
-  it("lists at least the standard colormaps", () => {
-    render(<ColormapSelector value="RdBu" onChange={() => {}} />);
-    const options = Array.from(
-      screen.getByRole("combobox").querySelectorAll("option")
-    ).map((o) => o.textContent);
-    expect(options).toContain("RdBu");
-    expect(options).toContain("Greys");
-    expect(options).toContain("Viridis");
-    expect(options).toContain("Jet");
+  it("lists the standard colormaps when opened", async () => {
+    renderSelector();
+    await userEvent.click(screen.getByRole("button"));
+    for (const name of ["RdBu", "seismics", "Gray", "Viridis", "Magma"]) {
+      expect(screen.getByRole("menuitem", { name })).toBeInTheDocument();
+    }
+    expect(screen.queryByRole("menuitem", { name: "Jet" })).not.toBeInTheDocument();
   });
 
-  it("calls onChange with new value when selection changes", async () => {
+  it("calls onChange with new value when a menu item is clicked", async () => {
     const onChange = vi.fn();
-    render(<ColormapSelector value="RdBu" onChange={onChange} />);
-    await userEvent.selectOptions(screen.getByRole("combobox"), "Viridis");
+    renderSelector({ onChange });
+    await userEvent.click(screen.getByRole("button"));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Viridis" }));
     expect(onChange).toHaveBeenCalledWith("Viridis");
   });
 
-  it("colormapForGroup returns correct defaults per group", () => {
-    expect(colormapForGroup("Seismic")).toBe("RdBu");
-    expect(colormapForGroup("Geology")).toBe("Greys");
-    expect(colormapForGroup("Closures")).toBe("Hot");
-    expect(colormapForGroup("Horizons")).toBe("Viridis");
-    expect(colormapForGroup("QC")).toBe("Viridis");
-    expect(colormapForGroup("Unknown")).toBe("Viridis");
+  it("calls onReverseChange when the Reverse checkbox is toggled", async () => {
+    const onReverseChange = vi.fn();
+    renderSelector({ onReverseChange });
+    await userEvent.click(screen.getByRole("checkbox", { name: /reverse/i }));
+    expect(onReverseChange).toHaveBeenCalledWith(true);
+  });
+
+  it("colormapForGroup returns seismics for every group", () => {
+    for (const group of ["Seismic", "Geology", "Closures", "Horizons", "QC", "Unknown"]) {
+      expect(colormapForGroup(group)).toBe("seismics");
+    }
   });
 });
 

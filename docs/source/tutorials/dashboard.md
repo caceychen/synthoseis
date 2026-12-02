@@ -34,43 +34,67 @@ On the first run `dev.sh` runs `npm install` automatically.
 
 ## 2. Open the webapp
 
-Navigate to [http://localhost:5173](http://localhost:5173).
+Navigate to [http://localhost:5173](http://localhost:5173). The navigation bar
+has five pages: **Viewer** (browse a project folder), **Runs**, **Compare**,
+**Preview** and **Configure & Launch**.
 
-You will see the **Runs** panel on the left and the **Launch** panel on the
-right.
+## 3. Configure and launch a run
 
-## 3. Submit a run
+On **Configure & Launch**:
 
-In the Launch panel:
+1. **Rock-physics model** — pick `example` (only models that
+   `rockphysics.select_rpm` can run are listed).
+2. **Project folder** — browse or type a destination directory.
+3. **Seed** (optional) — leave blank and the API draws one; either way it is
+   recorded and shown on the run's review page.
+4. Edit any parameter. Each input shows its allowed range; the form is checked
+   against the server as you type (`POST /api/config/validate`), with errors and
+   warnings under the offending input and a summary above the button.
+   **Run simulation** stays disabled while there are errors.
 
-1. **Project** — select `example` from the dropdown (auto-detected from
-   `rockphysics/`).
-2. **Project folder** — click **Browse** and choose a destination directory,
-   or type a path directly.
-3. **Run ID** — leave blank to auto-generate, or type `tutorial_run`.
-4. Accept the default cube shape (`300 × 300 × 1250`) and click **Launch**.
+## 4. Preview before you launch (optional)
 
-The run appears in the Runs panel with status `RUNNING`.
+**Preview** uses the values from the Configure page:
 
-## 4. Watch the logs
+- **Physics** — rock-physics depth trends, an AVO intercept–gradient crossplot
+  (brine/oil/gas sand plus reference AVO classes I–IV) and the Ricker wavelet
+  with its spectrum.
+- **Model preview** — choose **3-D geometry** *or* **Wedge** (one at a time; the
+  green tag shows which is active). The geometry preview runs the real Horizons +
+  Faults pipeline on a small cube as a background job: you see its status,
+  elapsed time against the timeout, and can **Cancel** it. Failures and timeouts
+  are reported with the worker's log tail. The wedge shows the gather for one
+  angle and its tuning curve.
 
-Click the run card. The **Log** tab streams stdout from the subprocess in real
-time via Server-Sent Events. You will see horizon construction, fault
-application, and seismic convolution phases scroll past.
+## 5. Follow the run
 
-Status changes to `COMPLETE` when the run finishes (typically 2–5 minutes).
+**Runs** lists every run with a status badge and exit code. A failed run shows
+its exception line; **Show error log** expands the last lines of output.
+**View logs** streams the live log. Tick two runs and click **Compare selected**.
 
-## 5. Explore output volumes
+## 6. Review the result
 
-Switch to the **Volumes** tab on the run card:
+**Review** opens one page per run: status (with a red banner and the error tail
+if it failed), seed and where it was recorded, key launch parameters, realised
+parameters (fault count, SNR, …), QC plots, and anything the run did not produce
+under *Not available*. The **Slices** section shows any output volume:
 
-- Use the **Volume selector** to switch between `seismic_angle_07`,
-  `seismic_angle_15`, `geologic_age`, `fault_segments`, etc.
-- Drag the **inline / crossline / depth** sliders to move through the cube.
-- The **Colormap selector** lets you choose a perceptually-uniform colormap
-  (RdBu is the default for seismic).
+- labelled axes (traces; time in ms), `seismics` colormap by default with a
+  symmetric range for amplitudes and min–max for properties;
+- **Overlays** draw closure, fault and label volumes as outlines on the slice;
+- click the slice (or *inspect the slice centre*) to see the values at that
+  point (lithology, Vp/Vs/ρ, fault and closure flags, amplitudes); properties
+  the run did not write are listed as not available;
+- **Export PNG** saves the current view; **Parameters JSON** downloads the
+  config, seed and realised parameters (its `launch_config` reproduces the run).
 
-## 6. Stop the services
+## 7. Compare two runs
+
+**Compare** shows the launch parameters that differ (toggle *Show all
+parameters*), the realised parameters that differ, and the same slice of the
+same array from both runs side by side, with a shared colour range by default.
+
+## 8. Stop the services
 
 Press `Ctrl-C` in the terminal where `dev.sh` is running. Both processes shut
 down cleanly.

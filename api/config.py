@@ -26,7 +26,9 @@ class SimulationConfig(BaseModel):
     project_folder: str
     work_folder: str
     run_id: str | None = None
-
+    # Optional RNG seed.  If omitted the API draws one so every dashboard run is
+    # reproducible and its seed can be shown on the run summary.
+    seed: int | None = Field(default=None, ge=0, lt=2**32)
     cube_shape: list[int] = Field(min_length=3, max_length=3)
     incident_angles: list[int] = Field(min_length=1, max_length=5)
     digi: int = Field(gt=0)
@@ -101,7 +103,7 @@ class SimulationConfig(BaseModel):
 
     def to_config_json(self) -> dict:
         """Serialise to the exact dict structure Parameters.__init__ expects."""
-        d = self.model_dump(exclude={"run_id"})
+        d = self.model_dump(exclude={"run_id", "seed"})
         d["sand_layer_fraction"] = {
             "min": self.sand_layer_fraction.min,
             "max": self.sand_layer_fraction.max,

@@ -6,7 +6,8 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      "/api": "http://localhost:8000",
+      // Override for a non-default API port, e.g. SYNTHOSEIS_API_URL=http://127.0.0.1:8100
+      "/api": process.env.SYNTHOSEIS_API_URL ?? "http://localhost:8000",
     },
   },
   test: {

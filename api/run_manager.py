@@ -8,9 +8,12 @@ Always run with workers=1.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 import sqlite3
+import sys
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator
@@ -21,6 +24,45 @@ DB_PATH: Path = Path(__file__).parent.parent / "runs.db"
 # In-memory registry of live subprocesses (run_id → Process).
 # Must remain a single-worker deployment — see module docstring.
 _processes: dict[str, asyncio.subprocess.Process] = {}
+
+# Live output of running subprocesses (run_id → _LiveLog).  The subprocess's
+# stdout is *always* drained by launch_run (an undrained pipe blocks the child
+# once the OS buffer fills), and SSE clients replay + follow this buffer.
+_live_logs: dict[str, "_LiveLog"] = {}
+# Run ids the user asked to cancel (so the exit is reported as "cancelled").
+_cancelled: set[str] = set()
+
+# How much of a failed run's output is stored on the run record.
+ERROR_TAIL_LINES = 40
+ERROR_TAIL_CHARS = 4000
+LIVE_LOG_MAX_LINES = 5000
+
+
+class _LiveLog:
+    """Bounded in-memory log of one running subprocess, with change notification."""
+
+    def __init__(self) -> None:
+        self.lines: deque[str] = deque(maxlen=LIVE_LOG_MAX_LINES)
+        self.dropped = 0  # lines evicted from the left so followers keep correct offsets
+        self.done = False
+        self.final_status: str | None = None
+        self.cond = asyncio.Condition()
+
+    async def append(self, line: str) -> None:
+        async with self.cond:
+            if len(self.lines) == self.lines.maxlen:
+                self.dropped += 1
+            self.lines.append(line)
+            self.cond.notify_all()
+
+    async def finish(self) -> None:
+        async with self.cond:
+            self.done = True
+            self.cond.notify_all()
+
+    def tail(self) -> str:
+        text = "\n".join(list(self.lines)[-ERROR_TAIL_LINES:])
+        return text[-ERROR_TAIL_CHARS:]
 
 # Heartbeat interval for SSE streams (seconds)
 HEARTBEAT_INTERVAL = 15
@@ -46,10 +88,18 @@ def init_db() -> None:
             config_json  TEXT,
             started_at   TEXT,
             ended_at     TEXT,
-            output_folder TEXT
+            output_folder TEXT,
+            exit_code    INTEGER,
+            error_tail   TEXT,
+            log_path     TEXT
         )
         """
     )
+    # Databases created before these columns existed are migrated in place.
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    for col, decl in (("exit_code", "INTEGER"), ("error_tail", "TEXT"), ("log_path", "TEXT")):
+        if col not in existing:
+            conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {decl}")
     conn.commit()
     conn.close()
 
@@ -58,7 +108,9 @@ def mark_orphans_failed() -> None:
     """Mark any RUNNING rows as FAILED (called on app startup to clean up orphans)."""
     conn = _connect()
     conn.execute(
-        "UPDATE runs SET status='FAILED', ended_at=datetime('now') WHERE status='RUNNING'"
+        "UPDATE runs SET status='FAILED', ended_at=datetime('now'), "
+        "error_tail=COALESCE(error_tail, 'API server restarted while this run was in progress; the run was abandoned.') "
+        "WHERE status='RUNNING'"
     )
     conn.commit()
     conn.close()
@@ -90,21 +142,36 @@ def list_runs() -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def _update_status(run_id: str, status: str, output_folder: str | None = None) -> None:
+def _update_status(
+    run_id: str,
+    status: str,
+    output_folder: str | None = None,
+    exit_code: int | None = None,
+    error_tail: str | None = None,
+) -> None:
     conn = _connect()
     if status in ("COMPLETE", "FAILED"):
+        sets = ["status=?", "ended_at=datetime('now')"]
+        args: list = [status]
         if output_folder is not None:
-            conn.execute(
-                "UPDATE runs SET status=?, ended_at=datetime('now'), output_folder=? WHERE run_id=?",
-                (status, output_folder, run_id),
-            )
-        else:
-            conn.execute(
-                "UPDATE runs SET status=?, ended_at=datetime('now') WHERE run_id=?",
-                (status, run_id),
-            )
+            sets.append("output_folder=?")
+            args.append(output_folder)
+        if exit_code is not None:
+            sets.append("exit_code=?")
+            args.append(exit_code)
+        if error_tail is not None:
+            sets.append("error_tail=?")
+            args.append(error_tail)
+        conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE run_id=?", (*args, run_id))
     else:
         conn.execute("UPDATE runs SET status=? WHERE run_id=?", (status, run_id))
+    conn.commit()
+    conn.close()
+
+
+def _set_log_path(run_id: str, log_path: str) -> None:
+    conn = _connect()
+    conn.execute("UPDATE runs SET log_path=? WHERE run_id=?", (log_path, run_id))
     conn.commit()
     conn.close()
 
@@ -116,15 +183,21 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
         run_id: Unique identifier for this run (also passed as --run_id).
         config_json_path: Absolute path to the written config JSON file.
         repo_root: Repository root — used as cwd so `python main.py` resolves.
+
+    The child's combined stdout/stderr is always drained here (never left to
+    fill the pipe), mirrored to ``run_<run_id>.log`` next to the config file,
+    and kept in a bounded in-memory buffer that SSE clients replay.  On a
+    non-zero exit the last lines are stored on the run record (``error_tail``)
+    together with ``exit_code`` so the UI can show *why* a run failed.
     """
-    import json as _json
     # Derive the expected output folder from the config so we can persist it
     # to runs.db once the run completes (needed by GET /api/runs/{id}/manifest).
     _project_folder = None
+    _seed = None
     try:
-        _cfg = _json.loads(Path(config_json_path).read_text())
+        _cfg = json.loads(Path(config_json_path).read_text())
         _project_folder = _cfg.get("project_folder", "")
-        _run_id_suffix = f"_{run_id}" if run_id else ""
+        _seed = _cfg.get("seed")
         # Parameters.py names the subfolder seismic__{datestamp}_{runid};
         # we don't know the datestamp yet, so we store the project_folder root
         # and let generate_manifest.py discover the exact subfolder.
@@ -132,30 +205,68 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
     except Exception:
         _output_folder = None
 
-    process = await asyncio.create_subprocess_exec(
-        "python",
-        "main.py",
-        "--config",
-        str(config_json_path),
-        "--run_id",
-        run_id,
-        cwd=str(repo_root),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-        env={
-            **os.environ,
-            # log.py falls back to /scratch when GC_LOG_DIR is unset, which is
-            # read-only on macOS. Point it at the project folder instead so the
-            # geocrawler.log file lands alongside the run output.
-            "GC_LOG_DIR": _output_folder or str(repo_root),
-        },
-    )
-    _processes[run_id] = process
+    live = _LiveLog()
+    _live_logs[run_id] = live
+    log_path = Path(config_json_path).with_name(f"run_{run_id}.log")
+    argv = [sys.executable, "main.py", "--config", str(config_json_path), "--run_id", run_id]
+    if _seed is not None:
+        argv += ["--seed", str(int(_seed))]
 
-    # Wait for the process and update status + output_folder on completion
-    return_code = await process.wait()
-    _processes.pop(run_id, None)
+    return_code: int | None = None
+    spawn_error: str | None = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(repo_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env={
+                **os.environ,
+                # log.py falls back to /scratch when GC_LOG_DIR is unset, which is
+                # read-only on macOS. Point it at the project folder instead so the
+                # geocrawler.log file lands alongside the run output.
+                "GC_LOG_DIR": _output_folder or str(repo_root),
+            },
+        )
+    except Exception as exc:  # e.g. interpreter missing: never leave the run stuck in RUNNING
+        spawn_error = f"Could not start the simulation process: {type(exc).__name__}: {exc}"
+        await live.append(spawn_error)
+    else:
+        _processes[run_id] = process
+        try:
+            _set_log_path(run_id, str(log_path))
+        except sqlite3.Error:
+            pass
+        try:
+            with open(log_path, "w", errors="replace") as logf:
+                assert process.stdout is not None
+                while True:
+                    raw = await process.stdout.readline()
+                    if raw == b"":
+                        break
+                    line = raw.decode(errors="replace").rstrip()
+                    logf.write(line + "\n")
+                    logf.flush()
+                    await live.append(line)
+        except OSError as exc:  # log file not writable: keep draining, keep going
+            await live.append(f"(could not write {log_path}: {exc})")
+            while await process.stdout.readline() != b"":
+                pass
+        return_code = await process.wait()
+        _processes.pop(run_id, None)
+
+    was_cancelled = run_id in _cancelled
+    _cancelled.discard(run_id)
     final_status = "COMPLETE" if return_code == 0 else "FAILED"
+
+    error_tail: str | None = None
+    if final_status == "FAILED":
+        if spawn_error:
+            error_tail = spawn_error
+        elif was_cancelled:
+            error_tail = "Cancelled by user"
+        else:
+            error_tail = f"Process exited with code {return_code}\n{live.tail()}".strip()
 
     # Resolve the actual seismic__ subfolder created by Parameters.py.
     # Parameters.py names it  seismic__{MMDD}_{HHMM}_{run_id}  but we don't
@@ -169,55 +280,85 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
             # Pick the most recently modified match in case of duplicates
             resolved_folder = max(matches, key=lambda p: Path(p).stat().st_mtime)
 
-    _update_status(run_id, final_status, output_folder=resolved_folder)
+    _update_status(
+        run_id, final_status, output_folder=resolved_folder,
+        exit_code=return_code if return_code is not None else -1, error_tail=error_tail,
+    )
+    live.final_status = final_status
+    await live.finish()
+    # Keep the buffer briefly for late SSE subscribers, then rely on the log file.
+    asyncio.get_running_loop().call_later(60, lambda: _live_logs.pop(run_id, None) if _live_logs.get(run_id) is live else None)
+
+
+def _sse(line: str) -> str:
+    return f"data: {line}\n\n"
 
 
 async def stream_logs(run_id: str) -> AsyncGenerator[str, None]:
     """Async generator that yields SSE-formatted strings for a run's stdout.
 
-    Sends a heartbeat comment every HEARTBEAT_INTERVAL seconds while waiting
-    for the next line of output.
+    Replays everything the run has printed so far, then follows it live.  Sends
+    a heartbeat comment every HEARTBEAT_INTERVAL seconds while waiting for the
+    next line.  For a run that is no longer live the saved ``run_<id>.log`` (if
+    any) is replayed.  The stream always ends with ``event: status`` carrying
+    COMPLETE or FAILED.
     """
-    process = _processes.get(run_id)
+    live = _live_logs.get(run_id)
 
-    if process is None or process.stdout is None:
-        # Process already finished or was never started — emit a quick status
+    if live is None:
+        # Not live (finished, or never started in this process): replay the log file.
         run = get_run(run_id)
+        log_path = run.get("log_path") if run else None
+        if log_path and Path(log_path).is_file():
+            try:
+                for line in Path(log_path).read_text(errors="replace").splitlines()[-LIVE_LOG_MAX_LINES:]:
+                    yield _sse(line)
+            except OSError:
+                pass
         final_status = run["status"] if run else "FAILED"
         yield f"event: status\ndata: {final_status}\n\n"
         return
 
-    async def _read_line() -> bytes | None:
-        try:
-            return await asyncio.wait_for(
-                process.stdout.readline(), timeout=HEARTBEAT_INTERVAL
-            )
-        except asyncio.TimeoutError:
-            return None
-
+    sent = 0  # absolute index of the next line to send (lines evicted before it are skipped)
     while True:
-        line = await _read_line()
-        if line is None:
-            # Timeout — send heartbeat
+        heartbeat = False
+        async with live.cond:
+            available_from = live.dropped
+            if sent < available_from:
+                sent = available_from
+            pending = list(live.lines)[sent - available_from:]
+            done = live.done
+            if not pending and not done:
+                try:
+                    await asyncio.wait_for(live.cond.wait(), timeout=HEARTBEAT_INTERVAL)
+                except asyncio.TimeoutError:
+                    heartbeat = True
+        # (yield only after releasing the condition so the producer is never blocked)
+        if heartbeat:
             yield ": heartbeat\n\n"
             continue
-        if line == b"":
-            # EOF — process finished
+        if not pending and not done:
+            continue
+        for line in pending:
+            yield _sse(line)
+        sent += len(pending)
+        if done and not pending:
             break
-        yield f"data: {line.decode(errors='replace').rstrip()}\n\n"
 
-    # Process finished — report final status
-    final_status = "COMPLETE" if (process.returncode == 0) else "FAILED"
+    final_status = getattr(live, "final_status", None) or (
+        (get_run(run_id) or {}).get("status", "FAILED")
+    )
     yield f"event: status\ndata: {final_status}\n\n"
 
 
 def cancel_run(run_id: str) -> None:
-    """Send SIGTERM to a running process and mark it FAILED in the DB."""
+    """Send SIGTERM to a running process and mark it FAILED ("Cancelled by user") in the DB."""
     process = _processes.get(run_id)
     if process is not None:
+        _cancelled.add(run_id)
         try:
             os.kill(process.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         _processes.pop(run_id, None)
-    _update_status(run_id, "FAILED")
+    _update_status(run_id, "FAILED", error_tail="Cancelled by user")

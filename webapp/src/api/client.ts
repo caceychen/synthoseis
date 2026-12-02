@@ -6,8 +6,83 @@
  * so relative URLs work in both environments.
  */
 import type { RunRecord, SimulationConfig, RunStatus } from "../types/simulation";
+import type {
+  AvoResponse,
+  CompareResponse,
+  ConfigRanges,
+  FieldMessages,
+  GeometryJob,
+  GeometryPreviewRequest,
+  InspectResponse,
+  RpmTrendsResponse,
+  RunSummary,
+  ValidationResult,
+  WaveletResponse,
+  WedgeRequest,
+  WedgeResponse,
+} from "../types/review";
 
 const BASE = "";
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/**
+ * HTTP error carrying the status and, for 422s, the API's per-field `fields`
+ * map (dotted path -> message) so forms can show inline errors.
+ */
+export class ApiError extends Error {
+  status: number;
+  fields: FieldMessages;
+  detail: unknown;
+
+  constructor(message: string, status: number, detail: unknown, fields: FieldMessages = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+    this.fields = fields;
+  }
+}
+
+/** Human-readable text for a FastAPI error body (`detail` string or list). */
+function describeDetail(body: unknown): string {
+  if (body && typeof body === "object") {
+    const b = body as { detail?: unknown; fields?: FieldMessages };
+    if (b.fields && Object.keys(b.fields).length > 0) {
+      return Object.entries(b.fields)
+        .map(([k, v]) => (k === "_" ? v : `${k}: ${v}`))
+        .join("; ");
+    }
+    if (typeof b.detail === "string") return b.detail;
+    if (b.detail !== undefined) return JSON.stringify(b.detail);
+  }
+  return "";
+}
+
+async function toApiError(label: string, res: Response): Promise<ApiError> {
+  const body = await res.json().catch(() => ({}));
+  const text = describeDetail(body);
+  const fields = (body as { fields?: FieldMessages })?.fields ?? {};
+  return new ApiError(`${label}: ${res.status}${text ? ` — ${text}` : ""}`, res.status, body, fields);
+}
+
+async function getJson<T>(path: string): Promise<T> {
+  const res = await fetch(`${BASE}${path}`);
+  if (!res.ok) throw await toApiError(`GET ${path.split("?")[0]}`, res);
+  return res.json();
+}
+
+async function sendJson<T>(method: "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) throw await toApiError(`${method} ${path}`, res);
+  return res.json();
+}
 
 // ---------------------------------------------------------------------------
 // Models
@@ -59,20 +134,14 @@ export async function getRun(runId: string): Promise<RunRecord | null> {
   return res.json();
 }
 
-/** Submit a new simulation run. Returns {run_id, status}. */
+/**
+ * Submit a new simulation run.  Returns {run_id, status, seed, warnings}.
+ * Throws ApiError; on 422 `err.fields` maps config paths to messages.
+ */
 export async function submitRun(
   config: SimulationConfig
-): Promise<{ run_id: string; status: RunStatus }> {
-  const res = await fetch(`${BASE}/api/runs`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config),
-  });
-  if (!res.ok) {
-    const detail = await res.json().catch(() => ({}));
-    throw new Error(`POST /api/runs: ${res.status} — ${JSON.stringify(detail)}`);
-  }
-  return res.json();
+): Promise<{ run_id: string; status: RunStatus; seed?: number; warnings?: FieldMessages }> {
+  return sendJson("POST", "/api/runs", config);
 }
 
 /** Cancel (DELETE) a running simulation. */
@@ -113,4 +182,111 @@ export async function fetchRunManifest(runId: string): Promise<unknown> {
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`GET /api/runs/${runId}/manifest: ${res.status}`);
   return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// Config validation (docs/dashboard-review-api.md §3)
+// ---------------------------------------------------------------------------
+
+/** Validate a (possibly partial) config. Always 200: {valid, errors, warnings}. */
+export async function validateConfig(config: unknown): Promise<ValidationResult> {
+  return sendJson("POST", "/api/config/validate", config);
+}
+
+/** Allowed min/max per config field, for input bounds and hints. */
+export async function fetchConfigRanges(): Promise<ConfigRanges> {
+  return getJson("/api/config/ranges");
+}
+
+// ---------------------------------------------------------------------------
+// Run review (§4–§7)
+// ---------------------------------------------------------------------------
+
+/** One-page run review: status/error, seed, config, parameters, arrays, QC plots. */
+export async function fetchRunSummary(runId: string): Promise<RunSummary> {
+  return getJson(`/api/runs/${encodeURIComponent(runId)}/summary`);
+}
+
+export interface CompareOptions {
+  array?: string;
+  axis?: string;
+  index?: number;
+}
+
+/** Parameter diff of two runs (+ aligned slice metadata when `array` is given). */
+export async function fetchCompare(
+  runA: string,
+  runB: string,
+  opts: CompareOptions = {}
+): Promise<CompareResponse> {
+  const q = new URLSearchParams({ run_a: runA, run_b: runB });
+  if (opts.array !== undefined) q.set("array", opts.array);
+  if (opts.axis !== undefined) q.set("axis", opts.axis);
+  if (opts.index !== undefined) q.set("index", String(opts.index));
+  return getJson(`/api/compare?${q.toString()}`);
+}
+
+/** URL of the parameters JSON download (served with Content-Disposition: attachment). */
+export function exportParametersUrl(runId: string): string {
+  return `${BASE}/api/runs/${encodeURIComponent(runId)}/export/parameters`;
+}
+
+/** Values of every available property at voxel (i, j, k); absent ones under `unavailable`. */
+export async function inspectPoint(
+  runId: string,
+  i: number,
+  j: number,
+  k: number
+): Promise<InspectResponse> {
+  const q = new URLSearchParams({ i: String(i), j: String(j), k: String(k) });
+  return getJson(`/api/runs/${encodeURIComponent(runId)}/inspect?${q.toString()}`);
+}
+
+// ---------------------------------------------------------------------------
+// Physics previews (§1, synchronous)
+// ---------------------------------------------------------------------------
+
+export async function previewRpmTrends(req: {
+  rpm?: string;
+  z_min?: number;
+  z_max?: number;
+  z_step?: number;
+}): Promise<RpmTrendsResponse> {
+  return sendJson("POST", "/api/preview/rpm-trends", req);
+}
+
+export async function previewAvo(req: {
+  rpm?: string;
+  depth_m?: number;
+  incident_angles?: number[];
+  include_reference_classes?: boolean;
+}): Promise<AvoResponse> {
+  return sendJson("POST", "/api/preview/avo", req);
+}
+
+export async function previewWavelet(req: { peak_hz?: number; digi?: number }): Promise<WaveletResponse> {
+  return sendJson("POST", "/api/preview/wavelet", req);
+}
+
+export async function previewWedge(req: WedgeRequest): Promise<WedgeResponse> {
+  return sendJson("POST", "/api/preview/wedge", req);
+}
+
+// ---------------------------------------------------------------------------
+// Geometry preview (§2, background job)
+// ---------------------------------------------------------------------------
+
+/** Start a geometry preview job (202). Throws ApiError 429 when the queue is full. */
+export async function startGeometryPreview(req: GeometryPreviewRequest): Promise<GeometryJob> {
+  return sendJson("POST", "/api/preview/geometry", req);
+}
+
+/** Job status; includes `result` once status is "complete". 404 once expired (1 h). */
+export async function getGeometryPreview(jobId: string): Promise<GeometryJob> {
+  return getJson(`/api/preview/geometry/${encodeURIComponent(jobId)}`);
+}
+
+/** Cancel a queued/running job (idempotent). */
+export async function cancelGeometryPreview(jobId: string): Promise<GeometryJob> {
+  return sendJson("DELETE", `/api/preview/geometry/${encodeURIComponent(jobId)}`);
 }
