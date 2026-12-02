@@ -85,6 +85,9 @@ function KeyValueTable({ rows }: { rows: Array<[React.ReactNode, React.ReactNode
   );
 }
 
+/** Refresh interval while a run is RUNNING/QUEUED. */
+export const POLL_MS = 5000;
+
 interface RunReviewProps {
   runId: string;
 }
@@ -96,33 +99,56 @@ export default function RunReview({ runId }: RunReviewProps): React.ReactElement
   const [showConfig, setShowConfig] = React.useState(false);
   const [showArrays, setShowArrays] = React.useState(false);
 
-  const load = React.useCallback(async () => {
-    try {
-      const s = await fetchRunSummary(runId);
-      setSummary(s);
-      setError(null);
-    } catch (err) {
-      setError({
-        message: err instanceof Error ? err.message : String(err),
-        notFound: err instanceof ApiError && err.status === 404,
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, [runId]);
+  // Only the newest request may update state: a response for a previous run id
+  // (or an older poll) arriving late is dropped, and switching runs aborts it.
+  const latestRequest = React.useRef(0);
+  const load = React.useCallback(
+    async (signal?: AbortSignal) => {
+      const seq = ++latestRequest.current;
+      const current = () => seq === latestRequest.current && !signal?.aborted;
+      try {
+        const s = await fetchRunSummary(runId, signal);
+        if (!current()) return;
+        setSummary(s);
+        setError(null);
+      } catch (err) {
+        if (!current()) return;
+        setError({
+          message: err instanceof Error ? err.message : String(err),
+          notFound: err instanceof ApiError && err.status === 404,
+        });
+      } finally {
+        if (current()) setLoading(false);
+      }
+    },
+    [runId]
+  );
 
   React.useEffect(() => {
+    const ctrl = new AbortController();
     setLoading(true);
     setSummary(null);
-    void load();
+    setError(null);
+    void load(ctrl.signal);
+    return () => ctrl.abort();
   }, [load]);
 
-  // Keep a running run's page fresh.
+  // Keep a running run's page fresh: the next poll is scheduled only after the
+  // previous one has finished, so slow responses never overlap.
   const running = summary?.status === "RUNNING" || summary?.status === "QUEUED";
   React.useEffect(() => {
     if (!running) return;
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      await load(ctrl.signal);
+      if (!ctrl.signal.aborted) timer = setTimeout(tick, POLL_MS);
+    };
+    timer = setTimeout(tick, POLL_MS);
+    return () => {
+      ctrl.abort();
+      clearTimeout(timer);
+    };
   }, [running, load]);
 
   if (loading) {
