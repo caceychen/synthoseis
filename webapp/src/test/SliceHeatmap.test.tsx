@@ -4,7 +4,7 @@
  */
 import React from "react";
 import { render, screen, fireEvent } from "@testing-library/react";
-import { vi, describe, it, expect } from "vitest";
+import { vi, describe, it, expect, afterEach } from "vitest";
 
 vi.mock("react-plotly.js/factory", () => {
   (globalThis as Record<string, unknown>).Plotly = {};
@@ -14,7 +14,8 @@ vi.mock("react-plotly.js/factory", () => {
         return (
           <div data-testid="plot" data-traces={JSON.stringify(props.data)} data-layout={JSON.stringify(props.layout)}>
             <button onClick={() => props.onClick?.({ points: [{ x: 1, y: 8 }] })}>click-cell</button>
-            <button onClick={() => props.onInitialized?.({}, document.createElement("div"))}>init</button>
+            <button onClick={() => props.onInitialized?.({}, ((globalThis as any).__gd ?? document.createElement("div")))}>init</button>
+            <button onClick={() => props.onUpdate?.({}, ((globalThis as any).__gd ?? document.createElement("div")))}>update</button>
           </div>
         );
       },
@@ -108,5 +109,60 @@ describe("SliceHeatmap", () => {
     );
     fireEvent.click(screen.getByText("init"));
     expect(onGraphReady).toHaveBeenCalledWith(expect.any(HTMLElement));
+  });
+
+  // Regression: Plotly drops every graph-div listener when it re-plots from scratch
+  // (Plots.purge), and react-plotly attaches `onClick` only once, so click-to-inspect
+  // intermittently stopped working in real browsers (found by the live smoke test).
+  describe("click listener survives a Plotly purge", () => {
+    function fakeGraphDiv() {
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      return {
+        on: (name: string, fn: (ev: unknown) => void) => listeners.set(name, [...(listeners.get(name) ?? []), fn]),
+        removeListener: (name: string, fn: (ev: unknown) => void) => {
+          const list = [...(listeners.get(name) ?? [])];
+          const at = list.lastIndexOf(fn);
+          if (at >= 0) list.splice(at, 1);
+          listeners.set(name, list);
+        },
+        emit: (name: string, ev: unknown) => [...(listeners.get(name) ?? [])].forEach((fn) => fn(ev)),
+        purge: () => listeners.clear(), // what Plotly.newPlot / Plots.purge does to gd._ev
+        count: (name: string) => (listeners.get(name) ?? []).length,
+      };
+    }
+    afterEach(() => {
+      delete (globalThis as Record<string, unknown>).__gd;
+    });
+
+    function renderWithGraph(onVoxelClick: () => void) {
+      const gd = fakeGraphDiv();
+      (globalThis as Record<string, unknown>).__gd = gd;
+      render(
+        <SliceHeatmap data={DATA} shape={[3, 4]} sliceType="inline" sliceIndex={5} dims={["inline", "crossline", "time"]}
+          colormap="seismics" reversed={false} rangeMode="symmetric" sampleRateMs={4} onVoxelClick={onVoxelClick} />
+      );
+      return gd;
+    }
+
+    it("binds exactly one plotly_click listener, however often the graph initialises/updates", () => {
+      const gd = renderWithGraph(vi.fn());
+      fireEvent.click(screen.getByText("init"));
+      fireEvent.click(screen.getByText("update"));
+      fireEvent.click(screen.getByText("update"));
+      expect(gd.count("plotly_click")).toBe(1);
+    });
+
+    it("re-binds after Plotly purged the listeners, and the listener reports the voxel", () => {
+      const onVoxelClick = vi.fn();
+      const gd = renderWithGraph(onVoxelClick);
+      fireEvent.click(screen.getByText("init"));
+      gd.purge();
+      expect(gd.count("plotly_click")).toBe(0);
+      fireEvent.click(screen.getByText("update"));
+      expect(gd.count("plotly_click")).toBe(1);
+      gd.emit("plotly_click", { points: [{ x: 1, y: 8 }] });
+      expect(onVoxelClick).toHaveBeenCalledTimes(1);
+      expect(onVoxelClick).toHaveBeenCalledWith({ i: 5, j: 1, k: 2 });
+    });
   });
 });

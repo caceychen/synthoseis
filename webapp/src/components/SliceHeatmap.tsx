@@ -206,11 +206,33 @@ function SliceHeatmap({
     cb(voxelFromCell(st, si, row, col));
   }, []);
 
+  // Plotly wipes every listener on the graph div when it re-plots from scratch
+  // (Plots.purge), but react-plotly attaches `onClick` only once -- so after such a
+  // re-plot the slice silently stopped reporting clicks (click-to-inspect worked only
+  // some of the time).  Re-bind the (stable) handler after every initialise/update;
+  // removing it first keeps it at exactly one listener.
+  const bindClick = React.useCallback(
+    (gd: HTMLElement) => {
+      const g = gd as unknown as {
+        on?: (name: string, fn: (ev: Readonly<Plotly.PlotMouseEvent>) => void) => void;
+        removeListener?: (name: string, fn: (ev: Readonly<Plotly.PlotMouseEvent>) => void) => void;
+      };
+      if (typeof g.on !== "function" || typeof g.removeListener !== "function") return;
+      g.removeListener("plotly_click", handleClick);
+      g.on("plotly_click", handleClick);
+    },
+    [handleClick]
+  );
+
   return (
     <Plot
       data={traces}
       layout={layout}
-      onInitialized={(_fig: unknown, gd: HTMLElement) => onGraphReady?.(gd)}
+      onInitialized={(_fig: unknown, gd: HTMLElement) => {
+        bindClick(gd);
+        onGraphReady?.(gd);
+      }}
+      onUpdate={(_fig: unknown, gd: HTMLElement) => bindClick(gd)}
       onClick={handleClick}
       useResizeHandler
       style={style}
