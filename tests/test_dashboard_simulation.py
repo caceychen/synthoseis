@@ -35,6 +35,8 @@ import pytest
 # ---------------------------------------------------------------------------
 
 SMOKE_CONFIG: dict = {
+    # select_rpm only supports "example" and "tagilsk"
+    "project": "example",
     # Geometry
     "cube_shape": [100, 100, 500],
     "incident_angles": [7, 15, 24],
@@ -95,7 +97,6 @@ def test_simulation_runs_end_to_end(tmp_path: pathlib.Path) -> None:
 
     config = {
         **SMOKE_CONFIG,
-        "project": "dashboard_smoke_direct",
         "project_folder": str(tmp_path / "project"),
         "work_folder": str(tmp_path / "work"),
     }
@@ -220,7 +221,6 @@ def test_dashboard_api_run_lifecycle(
 
     config = {
         **SMOKE_CONFIG,
-        "project": "dashboard_smoke_api",
         "project_folder": str(tmp / "project"),
         "work_folder": str(tmp / "work"),
     }
