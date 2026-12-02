@@ -257,6 +257,10 @@ else absent, or whose array is shorter than `k` (seismic has one sample fewer th
   (→ `FAILED`, `"Cancelled by user"`). Otherwise it returns **409**
   `{"detail": "...not running (status COMPLETE)...", "run_id", "status"}` and leaves the record
   unchanged, so a late cancel can no longer turn a COMPLETE run into FAILED.
+* Each run is started in its **own process group**; cancel sends `SIGTERM` to the group and `SIGKILL`
+  after 10 s (`run_manager.CANCEL_GRACE_S`) if anything is still alive, so numba/multiprocessing
+  children die too. A process that was already reaped is never signalled. API shutdown `SIGKILL`s
+  the groups of live runs (they would otherwise outlive the server and be marked FAILED as orphans).
 
 ---
 

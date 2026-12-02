@@ -13,6 +13,7 @@ import os
 import signal
 import sqlite3
 import sys
+import threading
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,11 @@ _processes: dict[str, asyncio.subprocess.Process] = {}
 _live_logs: dict[str, "_LiveLog"] = {}
 # Run ids the user asked to cancel (so the exit is reported as "cancelled").
 _cancelled: set[str] = set()
+# Pending SIGKILL escalations of cancelled runs (run_id → timer).
+_kill_timers: dict[str, threading.Timer] = {}
+
+#: Seconds between SIGTERM and SIGKILL of a cancelled run's process group.
+CANCEL_GRACE_S = 10.0
 
 # How much of a failed run's output is stored on the run record.
 ERROR_TAIL_LINES = 40
@@ -222,6 +228,9 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
             cwd=str(repo_root),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            # Own process group, so cancel/shutdown can signal the whole tree (numba /
+            # multiprocessing workers included) with killpg, as api/jobs.py does.
+            start_new_session=True,
             env={
                 **os.environ,
                 # log.py falls back to /scratch when GC_LOG_DIR is unset, which is
@@ -256,6 +265,9 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
                 pass
         return_code = await process.wait()
         _processes.pop(run_id, None)
+        timer = _kill_timers.pop(run_id, None)
+        if timer is not None:
+            timer.cancel()
 
     was_cancelled = run_id in _cancelled
     _cancelled.discard(run_id)
@@ -358,20 +370,51 @@ def is_live(run_id: str) -> bool:
     return process is not None and process.returncode is None
 
 
+def _signal_group(process, sig: int) -> None:
+    """Signal the run's process group, unless the process was already reaped.
+
+    After the leader is reaped its pid (= the group id) may be reused, so a stale
+    process is never signalled.
+    """
+    if process.returncode is not None:
+        return
+    try:
+        os.killpg(process.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def cancel_run(run_id: str) -> bool:
     """Terminate a live run and mark it FAILED ("Cancelled by user").
 
-    Returns ``False`` and changes nothing when the run has no live process (it already
-    finished, failed, or was started by another API process): a COMPLETE or FAILED
-    record must never be rewritten by a late cancel.
+    ``SIGTERM`` goes to the run's whole process group; whatever is still alive after
+    ``CANCEL_GRACE_S`` gets ``SIGKILL``.  Returns ``False`` and changes nothing when the
+    run has no live process (it already finished, failed, or was started by another API
+    process): a COMPLETE or FAILED record must never be rewritten by a late cancel.
     """
     if not is_live(run_id):
         return False
     process = _processes[run_id]
     _cancelled.add(run_id)
-    try:
-        os.kill(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+    _signal_group(process, signal.SIGTERM)
+    if run_id not in _kill_timers:
+        timer = threading.Timer(CANCEL_GRACE_S, _signal_group, (process, signal.SIGKILL))
+        timer.daemon = True
+        _kill_timers[run_id] = timer
+        timer.start()
     _update_status(run_id, "FAILED", error_tail="Cancelled by user")
     return True
+
+
+def shutdown() -> None:
+    """Kill every live run's process group (FastAPI lifespan shutdown).
+
+    Runs live in their own sessions, so they no longer die with the server's
+    terminal; without this they would keep running after the API exits and be
+    marked FAILED as orphans on the next start.
+    """
+    for process in list(_processes.values()):
+        _signal_group(process, signal.SIGKILL)
+    for timer in _kill_timers.values():
+        timer.cancel()
+    _kill_timers.clear()

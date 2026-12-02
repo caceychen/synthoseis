@@ -78,8 +78,10 @@ async def lifespan(app: FastAPI):
     init_db()
     mark_orphans_failed()
     yield
-    # Shutdown: kill any still-running preview jobs so no worker outlives the API.
+    # Shutdown: kill any still-running preview jobs and runs so no worker outlives the API
+    # (both run in their own process groups).
     jobs.shutdown_manager()
+    run_manager.shutdown()
 
 
 app = FastAPI(title="Synthoseis Launcher API", lifespan=lifespan)
