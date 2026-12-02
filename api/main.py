@@ -11,6 +11,21 @@ Routes:
   GET  /api/runs/{run_id}/manifest   - Return the run's zarr manifest JSON
   DELETE /api/runs/{run_id}          - Cancel a running simulation
 
+Dashboard review routes (contract: docs/dashboard-review-api.md):
+  POST /api/config/validate          - Per-field config validation (errors/warnings maps)
+  GET  /api/config/ranges            - Allowed ranges per config field
+  POST /api/preview/rpm-trends       - RPM depth trends            (synchronous)
+  POST /api/preview/avo              - AVO intercept/gradient      (synchronous)
+  POST /api/preview/wavelet          - Ricker wavelet + spectrum   (synchronous)
+  POST /api/preview/wedge            - Wedge gather                (synchronous)
+  POST /api/preview/geometry         - Start real-pipeline geometry preview (background job, 202)
+  GET  /api/preview/geometry/{job}   - Job status / result (queued|running|complete|failed|timeout|cancelled)
+  DELETE /api/preview/geometry/{job} - Cancel a geometry preview job
+  GET  /api/runs/{run_id}/summary    - One-page run review (status, seed, config, arrays, QC plots)
+  GET  /api/compare                  - Parameter diff + aligned slice metadata for two runs
+  GET  /api/runs/{run_id}/export/parameters - Parameters JSON download
+  GET  /api/runs/{run_id}/inspect    - Values at voxel (i, j, k)
+
 Static files (production):
   If webapp/dist/index.html exists, the built frontend is served at /.
 """
@@ -19,27 +34,31 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import secrets
 import subprocess
 import sys
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from api import run_manager
 from api.config import SimulationConfig
+from api.routes_config import router as config_router
 from api.run_manager import (
-    cancel_run,
     get_run,
     init_db,
     insert_run,
-    launch_run,
     list_runs,
     mark_orphans_failed,
     stream_logs,
 )
+from api.validation import validate_config
 
 REPO_ROOT = pathlib.Path(__file__).parent.parent
 
@@ -54,6 +73,36 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Synthoseis Launcher API", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """422 with the standard FastAPI ``detail`` list **plus** a ``fields`` map.
+
+    ``fields`` maps the dotted request path of each offending value (``body``/``query``
+    prefix dropped, e.g. ``sand_layer_fraction.max``) to its message, so forms can show
+    inline errors without parsing ``loc`` tuples.  Errors that belong to no field are
+    under ``"_"``.
+    """
+    errors = jsonable_encoder(exc.errors(), custom_encoder={Exception: str})
+    fields: dict[str, str] = {}
+    for err in errors:
+        loc = [str(p) for p in err.get("loc", ()) if p not in ("body", "query", "path")]
+        msg = err.get("msg", "invalid value")
+        if msg.startswith("Value error, "):
+            msg = msg[len("Value error, "):]
+        fields.setdefault(".".join(loc) or "_", msg)
+    # Model-level schema errors (e.g. min/max faults) have no field in ``loc``; for the launch
+    # endpoint re-run the shared validator on the raw body so they land on the right input.
+    if request.method == "POST" and request.url.path == "/api/runs" and isinstance(exc.body, dict):
+        attributed = validate_config(exc.body)["errors"]
+        if attributed:
+            fields.pop("_", None)
+            fields = {**fields, **attributed}
+    return JSONResponse(status_code=422, content={"detail": errors, "fields": fields})
+
+
+app.include_router(config_router)
 
 
 # ---------------------------------------------------------------------------
@@ -170,8 +219,24 @@ def api_get_run(run_id: str) -> dict:
 
 @app.post("/api/runs")
 async def api_create_run(config: SimulationConfig) -> dict:
-    """Validate config, persist a RUNNING record, and launch the subprocess."""
+    """Validate config, persist a RUNNING record, and launch the subprocess.
+
+    Beyond the schema, the same range / cross-field checks as
+    ``POST /api/config/validate`` apply: violations return ``422`` with a ``fields`` map.
+    ``seed`` is optional; if omitted one is drawn and recorded (returned here and stored in
+    the run's config) so the run is reproducible and the summary can show it.
+    """
+    checked = validate_config(config.model_dump())
+    if checked["errors"]:
+        raise RequestValidationError(
+            [
+                {"loc": ("body", *key.split(".")), "msg": msg, "type": "value_error"}
+                for key, msg in checked["errors"].items()
+            ]
+        )
+
     run_id = config.run_id or str(uuid.uuid4())
+    seed = config.seed if config.seed is not None else secrets.randbelow(2**32)
 
     # Write config JSON into the project folder
     project_folder = pathlib.Path(config.project_folder)
@@ -179,6 +244,7 @@ async def api_create_run(config: SimulationConfig) -> dict:
     config_path = project_folder / f"config_{run_id}.json"
     config_dict = config.to_config_json()
     config_dict["run_id"] = run_id
+    config_dict["seed"] = seed
     config_path.write_text(json.dumps(config_dict, indent=2))
 
     # Insert RUNNING record
@@ -186,9 +252,10 @@ async def api_create_run(config: SimulationConfig) -> dict:
 
     # Fire-and-forget — create_task schedules on the running event loop.
     # do not await so the HTTP response returns immediately.
-    asyncio.create_task(launch_run(run_id, str(config_path), REPO_ROOT))
+    # (Looked up on the module so tests can patch run_manager.launch_run.)
+    asyncio.create_task(run_manager.launch_run(run_id, str(config_path), REPO_ROOT))
 
-    return {"run_id": run_id, "status": "RUNNING"}
+    return {"run_id": run_id, "status": "RUNNING", "seed": seed, "warnings": checked["warnings"]}
 
 
 @app.delete("/api/runs/{run_id}")
@@ -196,7 +263,7 @@ def api_cancel_run(run_id: str) -> dict:
     run = get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
-    cancel_run(run_id)
+    run_manager.cancel_run(run_id)
     return {"run_id": run_id, "status": "FAILED"}
 
 
