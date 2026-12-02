@@ -65,7 +65,7 @@ class SimulationConfig(BaseModel):
     multiprocess_bp: bool = True
     model_store_in_memory: bool = False
     cleanup_intermediates: bool = True
-
+    seed_global_numpy_rng: bool = False
     @model_validator(mode="after")
     def thickness_ordering(self) -> "SimulationConfig":
         if self.thickness_min >= self.thickness_max:

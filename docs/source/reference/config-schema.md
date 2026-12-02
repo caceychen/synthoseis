@@ -52,6 +52,7 @@ schema is enforced by `api.config.SimulationConfig` (Pydantic v2).
 | `multiprocess_bp` | `bool` | `true` | Use multiprocessing for bandpass operations. |
 | `model_store_in_memory` | `bool` | `false` | Build the Zarr store in memory (faster, no disk writes during generation). |
 | `cleanup_intermediates` | `bool` | `true` | Delete `work_folder` contents after a successful run. |
+| `seed_global_numpy_rng` | `bool` | `false` | Also seed NumPy's *global* RNG from the run seed so `*_normalized*` and `*_augmented*` volumes are byte-reproducible for a given `--seed` (see below). Changes those volumes relative to legacy runs, which are unseeded. |
 | `fault_count_from_config` | `bool` | `false` | Opt in to honouring `min_number_faults` / `max_number_faults` in **every** fault mode (see below). Leave `false` to reproduce legacy output exactly. |
 
 ### `fault_count_from_config`
@@ -76,6 +77,26 @@ seed. Validation (clear `ValueError` at start-up):
   asks you to raise `max_number_faults`.
 
 Mode-specific fault throw ranges are unchanged.
+
+### Reproducibility and run metadata
+
+`--seed N` fixes every random stream derived from the master `SeedSequence`
+(horizons, faults, properties ...). The volumes that depend on those streams
+only — closures/labels, RFC and cumsum stacks — are byte-identical between runs
+with the same seed. Three code paths still draw from NumPy's *global* RNG
+(histogram normalisation of the seismic stacks, augmentation and simplex noise),
+so by default the `*_normalized*`, `*_normalized_augmented*` and
+`hc_closures_augmented` volumes differ from run to run even with the same seed.
+Set `"seed_global_numpy_rng": true` to seed that global RNG as well; the whole
+output is then byte-identical for a fixed seed. It is off by default because it
+changes those volumes relative to legacy output (the Rust parity oracle).
+
+Every output `*.zarr` store carries a `synthoseis_run` attribute (read it with
+`xarray.open_zarr(path).attrs["synthoseis_run"]`) holding: `seed`,
+`seed_entropy` (the exact `SeedSequence` entropy, as a string), `seed_source`
+(`argument`, `test_mode` or `random`), the `config` and `run_args` used, the
+active opt-in flags, and package / git / library versions. It contains no
+timestamps, so identical runs give identical metadata.
 
 ## Validation rules
 

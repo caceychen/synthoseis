@@ -15,7 +15,11 @@ from datagenerator.Horizons import build_unfaulted_depth_maps, create_facies_arr
 from datagenerator.Parameters import Parameters
 from datagenerator.Seismic import SeismicVolume
 from datagenerator.log import setup_logging
-from datagenerator.output_writer import write_volume_to_zarr
+from datagenerator.output_writer import (
+    build_run_metadata,
+    stamp_run_metadata,
+    write_volume_to_zarr,
+)
 from datagenerator.util import plot_3D_closure_plot
 
 
@@ -97,6 +101,23 @@ def build_model(user_json: str, run_id, test_mode: int = None, rpm_factors=None,
     )
     p.write_sqldict_to_logfile(f"{p.work_subfolder}/sql_log.txt")
     p.write_sqldict_to_db()
+
+    # Record the seed, config and versions in every output store's attrs
+    # (attrs only; array data is untouched).
+    stamp_run_metadata(
+        p.work_subfolder,
+        build_run_metadata(
+            p,
+            run_args={
+                "config_file": user_json,
+                "run_id": run_id,
+                "test_mode": test_mode,
+                "seed": seed,
+                "rpm_factors": rpm_factors,
+            },
+        ),
+        extra_stores=[getattr(p, "gather_store_path", None)],
+    )
 
     # Cleanup
     if getattr(p, 'cleanup_intermediates', True):

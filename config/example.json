@@ -41,6 +41,7 @@
   "model_qc_volumes": true,
   "model_store_in_memory": false,
   "cleanup_intermediates": true,
+  "seed_global_numpy_rng": false,
   "sand_on_sand_closures": true,
   "angle_gathers": {
     "enabled": false,

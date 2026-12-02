@@ -493,6 +493,10 @@ class Parameters:
         # Read from input json
         self.parameters_json = self._read_json()
         self._read_user_params()
+        if self.seed_global_numpy_rng:
+            # generate_state() does not advance the SeedSequence spawn counter,
+            # so the spawned child streams are identical with the flag on or off.
+            np.random.seed(int(self.master_ss.generate_state(1)[0]))
 
         # Directories
         model_dir = f"{dname}__{self.date_stamp}"
@@ -727,6 +731,16 @@ class Parameters:
         self.model_qc_volumes = d["model_qc_volumes"]
         self.model_store_in_memory = bool(d.get("model_store_in_memory", False))
         self.cleanup_intermediates = bool(d.get("cleanup_intermediates", True))
+        # Opt-in (default off): seed NumPy's *global* RNG from the master
+        # SeedSequence so the code paths that still use np.random (histogram
+        # normalisation, augmentation, simplex noise) become reproducible for a
+        # given seed. Off by default so default behaviour is unchanged.
+        self.seed_global_numpy_rng = d.get("seed_global_numpy_rng", False)
+        if not isinstance(self.seed_global_numpy_rng, bool):
+            raise ValueError(
+                "seed_global_numpy_rng must be true or false, "
+                f"got {self.seed_global_numpy_rng!r}"
+            )
 
         _proj_basename = os.path.basename(os.path.normpath(self.project_folder))
         self.gather_store_path = os.path.join(
