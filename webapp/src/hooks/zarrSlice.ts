@@ -127,9 +127,16 @@ export async function loadSlice(
   return slice;
 }
 
+const EMPTY_SLICE: SliceState = { data: null, shape: null, loading: false, error: null };
+const LOADING_SLICE: SliceState = { data: null, shape: null, loading: true, error: null };
+
 /**
  * React hook: load a slice from an absolute store URL.  Pass `storeUrl = null`
  * to load nothing (state stays empty, not loading).
+ *
+ * Results are tagged with the request they answer: after the URL, variable,
+ * axis or index changes, the previous slice is never returned for the new
+ * request (cached slices are returned at once, otherwise `loading`).
  */
 export function useSliceAt(
   storeUrl: string | null,
@@ -137,40 +144,34 @@ export function useSliceAt(
   sliceType: SliceType,
   index: number
 ): SliceState {
-  const [state, setState] = React.useState<SliceState>({
-    data: null,
-    shape: null,
-    loading: false,
-    error: null,
+  const key = storeUrl && variable ? cacheKey(storeUrl, variable, sliceType, index) : null;
+  const [state, setState] = React.useState<{ key: string | null; value: SliceState }>({
+    key: null,
+    value: EMPTY_SLICE,
   });
 
   React.useEffect(() => {
-    if (!storeUrl || !variable) {
-      setState({ data: null, shape: null, loading: false, error: null });
-      return;
-    }
+    if (!key || !storeUrl) return;
     let cancelled = false;
-    const cached = getCachedSlice(storeUrl, variable, sliceType, index);
-    if (cached) {
-      setState({ data: cached.data, shape: cached.shape, loading: false, error: null });
-      return;
-    }
-    setState((prev) => ({ ...prev, loading: true, error: null }));
     loadSlice(storeUrl, variable, sliceType, index)
       .then((s) => {
-        if (!cancelled) setState({ data: s.data, shape: s.shape, loading: false, error: null });
+        if (!cancelled) setState({ key, value: { data: s.data, shape: s.shape, loading: false, error: null } });
       })
       .catch((err) => {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : "Could not load volume chunk";
-        setState({ data: null, shape: null, loading: false, error: msg });
+        setState({ key, value: { data: null, shape: null, loading: false, error: msg } });
       });
     return () => {
       cancelled = true;
     };
-  }, [storeUrl, variable, sliceType, index]);
+    // `key` encodes storeUrl, variable, sliceType and index.
+  }, [key]);
 
-  return state;
+  if (!key || !storeUrl) return EMPTY_SLICE;
+  if (state.key === key) return state.value;
+  const cached = getCachedSlice(storeUrl, variable, sliceType, index);
+  return cached ? { data: cached.data, shape: cached.shape, loading: false, error: null } : LOADING_SLICE;
 }
 
 export interface SliceRequest {
@@ -179,47 +180,56 @@ export interface SliceRequest {
   variable: string;
 }
 
+export interface SlicesState {
+  slices: Record<string, Slice2D>;
+  errors: Record<string, string>;
+  loading: boolean;
+}
+
 /**
  * Load the same slice from several stores (used for overlays).  Returns a map
  * id -> slice; failures are reported per id in `errors` (never silently dropped).
+ *
+ * Like `useSliceAt`, results are tagged with their request: overlays of the
+ * previous index/axis are never returned for a new one (no outlines from
+ * slice 10 drawn on slice 11 while it loads).
  */
-export function useSlices(
-  requests: SliceRequest[],
-  sliceType: SliceType,
-  index: number
-): { slices: Record<string, Slice2D>; errors: Record<string, string>; loading: boolean } {
-  const [state, setState] = React.useState<{
-    slices: Record<string, Slice2D>;
-    errors: Record<string, string>;
-    loading: boolean;
-  }>({ slices: {}, errors: {}, loading: false });
-  const reqKey = JSON.stringify(requests);
+const NO_SLICES: SlicesState = { slices: {}, errors: {}, loading: false };
+
+export function useSlices(requests: SliceRequest[], sliceType: SliceType, index: number): SlicesState {
+  const key = JSON.stringify([requests.map((r) => [r.id, r.storeUrl, r.variable]), sliceType, index]);
+  const [state, setState] = React.useState<{ key: string | null; value: SlicesState }>({
+    key: null,
+    value: { slices: {}, errors: {}, loading: false },
+  });
 
   React.useEffect(() => {
-    const reqs: SliceRequest[] = JSON.parse(reqKey);
-    if (reqs.length === 0) {
-      setState({ slices: {}, errors: {}, loading: false });
-      return;
-    }
+    const [ids, st, idx] = JSON.parse(key) as [[string, string, string][], SliceType, number];
+    if (ids.length === 0) return;
     let cancelled = false;
-    setState((prev) => ({ ...prev, loading: true }));
-    Promise.allSettled(reqs.map((r) => loadSlice(r.storeUrl, r.variable, sliceType, index))).then(
-      (results) => {
-        if (cancelled) return;
-        const slices: Record<string, Slice2D> = {};
-        const errors: Record<string, string> = {};
-        results.forEach((res, n) => {
-          const id = reqs[n].id;
-          if (res.status === "fulfilled") slices[id] = res.value;
-          else errors[id] = res.reason instanceof Error ? res.reason.message : String(res.reason);
-        });
-        setState({ slices, errors, loading: false });
-      }
-    );
+    Promise.allSettled(ids.map(([, url, variable]) => loadSlice(url, variable, st, idx))).then((results) => {
+      if (cancelled) return;
+      const slices: Record<string, Slice2D> = {};
+      const errors: Record<string, string> = {};
+      results.forEach((res, n) => {
+        const id = ids[n][0];
+        if (res.status === "fulfilled") slices[id] = res.value;
+        else errors[id] = res.reason instanceof Error ? res.reason.message : String(res.reason);
+      });
+      setState({ key, value: { slices, errors, loading: false } });
+    });
     return () => {
       cancelled = true;
     };
-  }, [reqKey, sliceType, index]);
+  }, [key]);
 
-  return state;
+  if (requests.length === 0) return NO_SLICES;
+  if (state.key === key) return state.value;
+  const slices: Record<string, Slice2D> = {};
+  for (const r of requests) {
+    const cached = getCachedSlice(r.storeUrl, r.variable, sliceType, index);
+    if (!cached) return { slices: {}, errors: {}, loading: true };
+    slices[r.id] = cached;
+  }
+  return { slices, errors: {}, loading: false };
 }
