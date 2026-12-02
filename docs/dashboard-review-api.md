@@ -122,7 +122,9 @@ slower); the preview covers horizons, faults and facies.
     "faults": {"inline": [..], "time_ms": [..], "clipped_to_geology": true, "max_points": 4000}
   },
   "summary": {"n_horizons": 81, "n_faults": 2, "fault_mode": "random", "n_onlap_episodes": 4,
-              "fault_points_in_section": 104, "sand_fraction_target": 0.114, "elapsed_s": 7.6},
+              "fault_voxels_in_cube": 1530, "fault_points_in_section": 104,
+              "sand_fraction_target": 0.114, "elapsed_s": 7.6},
+  "warnings": [],
   "units": {"time": "ms", "inline": "trace index"}
 }
 ```
@@ -130,7 +132,10 @@ slower); the preview covers horizons, faults and facies.
 `layer_facies[i]` is the facies of the layer between horizon *i* and *i+1*
 (−1 water, 0 shale, 1 sand). Plot each layer as `fill_between(horizons_ms[i], horizons_ms[i+1])`
 (y axis reversed) and the fault points as a scatter overlay. A fault count of 0 in the section does
-not mean 0 faults in the cube (`summary.n_faults`): faults need not cross the middle crossline.
+not mean 0 faults in the cube (`summary.n_faults`): faults need not cross the middle crossline, and
+on small grids they can miss the cube entirely. `warnings` (list of strings, show them) says so
+explicitly in both cases, e.g. *"7 faults were drawn but none intersect the 30x30 preview cube;
+increase grid_size or try another seed."*
 
 **Job manager semantics** (`api/jobs.py`): each job is a subprocess in its own process group, so
 timeout/cancel `SIGKILL` the whole group and a hung worker cannot wedge the API. At most 2 run at

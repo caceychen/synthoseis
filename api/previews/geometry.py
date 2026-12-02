@@ -169,6 +169,23 @@ def run_geometry_preview(spec: dict[str, Any]) -> dict[str, Any]:
 
         n_hz = dm.shape[1]
         facies_layers = [int(x) if float(x) == int(x) else float(x) for x in np.asarray(facies)[: n_hz - 1]]
+
+        # Faults are placed by the pipeline in fractions of the cube; on a small grid they can all
+        # miss it (or just the mid section).  Say so instead of showing a "7 faults" label over
+        # a fault-free picture.
+        n_fault_voxels = int((np.asarray(f.fault_planes[:]) > 0).sum()) if include_faults else 0
+        n_faults = int(p.number_faults) if include_faults else 0
+        warnings: list[str] = []
+        if include_faults and n_faults > 0 and n_fault_voxels == 0:
+            warnings.append(
+                f"{n_faults} faults were drawn but none intersect the {p.cube_shape[0]}x{p.cube_shape[1]} "
+                "preview cube; increase grid_size or try another seed."
+            )
+        elif include_faults and n_fault_voxels > 0 and not fault_il:
+            warnings.append(
+                "faults intersect the preview cube but not the displayed section "
+                f"(crossline {mid}); try another seed."
+            )
         return {
             "seed": seed,
             "include_faults": include_faults,
@@ -189,13 +206,15 @@ def run_geometry_preview(spec: dict[str, Any]) -> dict[str, Any]:
             },
             "summary": {
                 "n_horizons": int(n_hz),
-                "n_faults": int(p.number_faults) if include_faults else 0,
+                "n_faults": n_faults,
                 "fault_mode": str(p.fmode) if include_faults else "none",
                 "n_onlap_episodes": int(len(onlap_list)) if onlap_list is not None else 0,
+                "fault_voxels_in_cube": n_fault_voxels,
                 "fault_points_in_section": len(fault_il),
                 "sand_fraction_target": round(float(p.sand_layer_pct), 4),
                 "elapsed_s": round(time.time() - t0, 2),
             },
+            "warnings": warnings,
             "units": {"time": "ms", "inline": "trace index"},
         }
     finally:

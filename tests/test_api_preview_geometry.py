@@ -146,17 +146,18 @@ def test_geometry_request_validation(dash_client, dash_jobs, body, field):
 
 @pytest.fixture(scope="module")
 def real_results():
-    """Run three real previews (faults on, faults off x2) concurrently; return their results."""
+    """Run four real previews (faults on, faults off x2, faults that miss the grid) concurrently."""
     from fastapi.testclient import TestClient
 
     from api import jobs
     from api.main import app
 
-    jobs.set_manager(jobs.JobManager(max_concurrent=3, max_pending=0, cwd=jobs.Path(__file__).parent.parent))
+    jobs.set_manager(jobs.JobManager(max_concurrent=4, max_pending=0, cwd=jobs.Path(__file__).parent.parent))
     try:
         with TestClient(app) as c:
             ids = {}
-            for name, extra in (("faults", {}), ("off_a", {"include_faults": False}), ("off_b", {"include_faults": False})):
+            for name, extra in (("faults", {}), ("off_a", {"include_faults": False}), ("off_b", {"include_faults": False}),
+                                ("miss", {"seed": 5})):
                 r = c.post("/api/preview/geometry", json={"seed": 1, "grid_size": 30, "n_samples": 500, "timeout_s": 240, **extra})
                 assert r.status_code == 202, r.text
                 ids[name] = r.json()["job_id"]
@@ -176,6 +177,7 @@ def test_real_pipeline_with_faults(real_results):
     assert len(sec["horizons_ms"]) == n_h and all(len(h) == 30 for h in sec["horizons_ms"])
     assert len(sec["layer_facies"]) == n_h - 1
     assert res["summary"]["n_faults"] >= 1
+    assert res["summary"]["fault_voxels_in_cube"] > 0 and res["warnings"] == []
     f = sec["faults"]
     assert len(f["inline"]) == len(f["time_ms"]) == res["summary"]["fault_points_in_section"] > 0
     # overlay clipping: no fault point above the shallowest horizon or below the deepest
@@ -192,6 +194,16 @@ def test_real_pipeline_faults_off_keeps_geometry_and_is_reproducible(real_result
     hb = np.array(b["result"]["section"]["horizons_ms"])
     np.testing.assert_array_equal(ha, hb)  # same seed => identical section
     assert a["result"]["summary"]["n_faults"] == 0 and a["result"]["section"]["faults"]["inline"] == []
+    assert a["result"]["warnings"] == []
     # identity displacement: horizons keep their structure instead of collapsing flat
     assert np.ptp(ha[ha.shape[0] // 2]) > 10  # ms of relief along a mid-stack horizon
     assert len({round(float(v), 1) for v in ha[ha.shape[0] // 2]}) > 5
+
+
+def test_real_pipeline_warns_when_faults_miss_the_preview_cube(real_results):
+    """Seed 5 draws 7 relay-ramp faults on a 30x30 grid, none of which intersect it."""
+    done = real_results["miss"]
+    assert done["status"] == "complete", done.get("message") or done.get("log_tail")
+    res = done["result"]
+    assert res["summary"]["n_faults"] > 0 and res["summary"]["fault_voxels_in_cube"] == 0
+    assert any("none intersect" in w and "grid_size" in w for w in res["warnings"])
