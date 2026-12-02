@@ -85,6 +85,11 @@ class SimulationConfig(BaseModel):
             raise ValueError(
                 "min_number_faults must be >= 1 when fault_count_from_config is true"
             )
+        if self.fault_count_from_config and self.max_number_faults < 2:
+            raise ValueError(
+                "max_number_faults must be >= 2 when fault_count_from_config is true "
+                "(the stair_case and horst_and_graben fault modes need at least 2 faults)"
+            )
         return self
 
     @field_validator("cube_shape")

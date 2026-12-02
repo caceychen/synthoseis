@@ -288,7 +288,8 @@ def test_flag_real_parameters_with_small_max(tmp_path):
 
 
 def test_validate_accepts_good_ranges():
-    validate_fault_count_config(1, 1)
+    validate_fault_count_config(1, 2)
+    validate_fault_count_config(2, 2)
     validate_fault_count_config(2, 5)
     validate_fault_count_config(np.int64(1), np.int64(3))
 
@@ -297,6 +298,9 @@ def test_validate_accepts_good_ranges():
     "lo,hi,fragment",
     [
         (5, 3, "min_number_faults must be <= max_number_faults"),
+        (1, 1, "max_number_faults must be >= 2"),
+        (1, 0, "max_number_faults must be >= 2"),
+        (np.int64(1), np.int64(1), "max_number_faults must be >= 2"),
         (0, 3, "min_number_faults must be >= 1"),
         (-1, 3, "min_number_faults must be >= 1"),
         (1.5, 3, "min_number_faults must be an integer"),
@@ -320,12 +324,46 @@ def test_flag_min_greater_than_max_fails_fast_at_config_read(tmp_path):
         p.setup_model(seed=0)
 
 
+def test_validate_max_below_two_message_names_the_modes():
+    with pytest.raises(ValueError) as err:
+        validate_fault_count_config(1, 1)
+    msg = str(err.value)
+    assert "fault_count_from_config is true" in msg and "got 1" in msg
+    assert "stair_case" in msg and "horst_and_graben" in msg
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_flag_max_below_two_fails_fast_at_config_read_for_every_seed(tmp_path, seed):
+    """Rejected up front, not only for seeds that happen to draw stair_case /
+    horst_and_graben (the runtime check in _draw_fault_count stays as a
+    second line of defence)."""
+    p = Parameters(
+        _config(tmp_path, fault_count_from_config=True,
+                min_number_faults=1, max_number_faults=1),
+        test_mode=50,
+    )
+    with pytest.raises(ValueError, match="max_number_faults must be >= 2"):
+        p.setup_model(seed=seed)
+
+
 def test_default_does_not_validate_ranges(tmp_path):
     """Legacy behaviour: no new validation unless the flag is on."""
     p = Parameters(_config(tmp_path, min_number_faults=4, max_number_faults=2), test_mode=50)
     p.parameters_json = p._read_json()
     p._read_user_params()  # must not raise
     assert p.fault_count_from_config is False
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_default_accepts_max_below_two(tmp_path, flag):
+    """Flag off/absent: max_number_faults=1 is read without error, as before."""
+    overrides = dict(min_number_faults=1, max_number_faults=1)
+    if flag is not None:
+        overrides["fault_count_from_config"] = flag
+    p = Parameters(_config(tmp_path, **overrides), test_mode=50)
+    p.parameters_json = p._read_json()
+    p._read_user_params()  # must not raise
+    assert (p.min_number_faults, p.max_number_faults) == (1, 1)
 
 
 @pytest.mark.parametrize("bad", ["false", "true", 1, 0, None])
@@ -336,6 +374,8 @@ def test_flag_must_be_a_real_boolean(tmp_path, bad):
 
 
 def test_stair_case_or_horst_with_max_one_gives_clear_error():
+    """Defence in depth: config validation rejects max_number_faults < 2 with the
+    flag on, but _draw_fault_count still refuses if it is ever bypassed."""
     for fmode in ("stair_case", "horst_and_graben"):
         seed = _stub_seed_for_mode(fmode)
         stub = _stub(seed, 1, 1, True)
@@ -371,3 +411,22 @@ def test_api_model_accepts_and_validates_flag():
     assert on.to_config_json()["fault_count_from_config"] is True
     with pytest.raises(ValidationError, match="min_number_faults must be >= 1"):
         SimulationConfig(**{**base, "fault_count_from_config": True, "min_number_faults": 0})
+
+
+def test_api_model_rejects_max_below_two_only_with_flag():
+    from pydantic import ValidationError
+
+    from api.config import SimulationConfig
+
+    example = json.loads(
+        (__import__("pathlib").Path(__file__).parent.parent / "config" / "example.json").read_text()
+    )
+    base = {k: v for k, v in example.items() if k in SimulationConfig.model_fields}
+    small = {**base, "min_number_faults": 1, "max_number_faults": 1}
+    # flag off / absent: unchanged, accepted
+    assert SimulationConfig(**small).max_number_faults == 1
+    assert SimulationConfig(**{**small, "fault_count_from_config": False}).max_number_faults == 1
+    with pytest.raises(ValidationError, match="max_number_faults must be >= 2"):
+        SimulationConfig(**{**small, "fault_count_from_config": True})
+    ok = SimulationConfig(**{**small, "fault_count_from_config": True, "max_number_faults": 2})
+    assert ok.max_number_faults == 2
