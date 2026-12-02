@@ -42,6 +42,7 @@
   "model_store_in_memory": false,
   "cleanup_intermediates": true,
   "seed_global_numpy_rng": false,
+  "ava_labels": false,
   "sand_on_sand_closures": true,
   "angle_gathers": {
     "enabled": false,

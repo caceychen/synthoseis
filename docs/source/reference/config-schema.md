@@ -54,6 +54,7 @@ schema is enforced by `api.config.SimulationConfig` (Pydantic v2).
 | `cleanup_intermediates` | `bool` | `true` | Delete `work_folder` contents after a successful run. |
 | `seed_global_numpy_rng` | `bool` | `false` | Also seed NumPy's *global* RNG from the run seed so `*_normalized*` and `*_augmented*` volumes are byte-reproducible for a given `--seed` (see below). Changes those volumes relative to legacy runs, which are unseeded. |
 | `fault_count_from_config` | `bool` | `false` | Opt in to honouring `min_number_faults` / `max_number_faults` in **every** fault mode (see below). Leave `false` to reproduce legacy output exactly. |
+| `ava_labels` | `bool` | `false` | Also write measured AVA class labels, Shuey intercept/gradient and closure AVA semantics to `<run>/ava/` (see below). Extra outputs only; all other volumes are unchanged. |
 
 ### `fault_count_from_config`
 
@@ -77,6 +78,29 @@ seed. Validation (clear `ValueError` at start-up):
   asks you to raise `max_number_faults`.
 
 Mode-specific fault throw ranges are unchanged.
+
+### `ava_labels`
+
+With `"ava_labels": true` the run additionally writes these stores to
+`<run>/ava/` (one variable per store, dims `inline, crossline, time`):
+
+| Store | Variable | dtype | Content |
+|---|---|---|---|
+| `intercept_clean`, `gradient_clean` | `intercept`, `gradient` | float32 | Shuey fit `R = A + B sin²θ` over all model angles of the noise-free reflectivity |
+| `ava_measured_clean` | `label` | uint8 | AVA class from near/far noise-free reflectivity |
+| `intercept_final`, `gradient_final`, `ava_measured_final` | as above | | same, from the final (noise added, band-limited, cumsum, normalised) stacks |
+| `interface_top` | `label` | uint8 | 1 at the top interface of each oil/gas closure (reflectivity time axis) |
+| `ava_validity_body` | `label` | uint8 | 1 inside oil or gas closures (model time axis, as `closures/`) |
+
+Class encoding: 0 background, 1 I, 2 IIp, 3 II, 4 III, 5 IV (legacy AVAEDA
+near/far rules, see `datagenerator/ava.py`). Near/far are the first and last
+model angles (0° and 45° when `model_qc_volumes` is on); the attrs record
+`angles_deg`, `near_angle_deg`, `far_angle_deg`. Labels are zeroed above depth
+horizon 1 minus 5 samples. The step only reads existing volumes and draws no
+random numbers, so every other output is byte-identical with the flag on or
+off. Assigning *target* AVA classes per closure (geocrawler's AVA recipes) is
+not wired yet: it needs a rock-physics model that applies recipe saturations
+and porosity shifts.
 
 ### Reproducibility and run metadata
 

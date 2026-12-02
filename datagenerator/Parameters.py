@@ -740,6 +740,14 @@ class Parameters:
                 "seed_global_numpy_rng must be true or false, "
                 f"got {self.seed_global_numpy_rng!r}"
             )
+        # Opt-in (default off): also write measured AVA class labels, Shuey
+        # intercept/gradient and closure-derived AVA semantics to <run>/ava/.
+        # Pure post-processing of existing volumes: draws no random numbers.
+        self.ava_labels = d.get("ava_labels", False)
+        if not isinstance(self.ava_labels, bool):
+            raise ValueError(
+                f"ava_labels must be true or false, got {self.ava_labels!r}"
+            )
 
         _proj_basename = os.path.basename(os.path.normpath(self.project_folder))
         self.gather_store_path = os.path.join(
