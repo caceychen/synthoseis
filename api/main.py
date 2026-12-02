@@ -292,12 +292,26 @@ async def api_create_run(config: SimulationConfig) -> dict | JSONResponse:
     return {"run_id": run_id, "status": "RUNNING", "seed": seed, "warnings": checked["warnings"]}
 
 
-@app.delete("/api/runs/{run_id}")
-def api_cancel_run(run_id: str) -> dict:
+@app.delete("/api/runs/{run_id}", response_model=None)
+def api_cancel_run(run_id: str) -> dict | JSONResponse:
+    """Cancel a live run (-> FAILED, "Cancelled by user").
+
+    ``409`` with the current ``status`` if the run has no live process (already
+    COMPLETE/FAILED, or orphaned by an API restart); the record is left unchanged.
+    """
     run = get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
-    run_manager.cancel_run(run_id)
+    if not run_manager.cancel_run(run_id):
+        status = (get_run(run_id) or run)["status"]
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": f"Run '{run_id}' is not running (status {status}); nothing to cancel.",
+                "run_id": run_id,
+                "status": status,
+            },
+        )
     return {"run_id": run_id, "status": "FAILED"}
 
 

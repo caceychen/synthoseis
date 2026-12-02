@@ -207,8 +207,8 @@ def test_delete_running_run_returns_200(client, monkeypatch, tmp_path):
     post_resp = client.post("/api/runs", json=cfg)
     run_id = post_resp.json()["run_id"]
 
-    # Mock cancel so no real SIGTERM
-    monkeypatch.setattr(rm, "cancel_run", lambda rid: None)
+    # Mock cancel so no real SIGTERM (True = a live process was signalled)
+    monkeypatch.setattr(rm, "cancel_run", lambda rid: True)
 
     resp = client.delete(f"/api/runs/{run_id}")
     assert resp.status_code == 200

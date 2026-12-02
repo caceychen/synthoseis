@@ -46,7 +46,7 @@ background jobs end in an explicit `failed` / `timeout` / `cancelled` status wit
 | 8 | `GET /api/runs/{run_id}` (existing, extended) | – | run row + `exit_code`, `error_tail`, `log_path` |
 
 Status codes: `200`, `202` (job accepted), `403` (`/api/zarr` path outside the run folders),
-`404` (unknown run/job, or run has no output), `409` (`run_id` already used),
+`404` (unknown run/job, or run has no output), `409` (`run_id` already used; cancel of a run that is not live),
 `422` (validation), `429` (preview queue full). See [Security](#security-and-network-exposure).
 
 ---
@@ -253,6 +253,10 @@ else absent, or whose array is shorter than `k` (seismic has one sample fewer th
   UI was streaming logs. `GET /api/runs/{id}/logs` (SSE) now replays everything so far, then follows live,
   and for finished runs replays the log file; the stream always ends with `event: status`.
 * The subprocess uses `sys.executable` instead of a bare `python` (not on `PATH` on some hosts).
+* `DELETE /api/runs/{run_id}` cancels only a run whose process is **live** in this API process
+  (→ `FAILED`, `"Cancelled by user"`). Otherwise it returns **409**
+  `{"detail": "...not running (status COMPLETE)...", "run_id", "status"}` and leaves the record
+  unchanged, so a late cancel can no longer turn a COMPLETE run into FAILED.
 
 ---
 

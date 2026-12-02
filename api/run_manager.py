@@ -352,14 +352,26 @@ async def stream_logs(run_id: str) -> AsyncGenerator[str, None]:
     yield f"event: status\ndata: {final_status}\n\n"
 
 
-def cancel_run(run_id: str) -> None:
-    """Send SIGTERM to a running process and mark it FAILED ("Cancelled by user") in the DB."""
+def is_live(run_id: str) -> bool:
+    """True if this API process started the run and its process has not been reaped yet."""
     process = _processes.get(run_id)
-    if process is not None:
-        _cancelled.add(run_id)
-        try:
-            os.kill(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        _processes.pop(run_id, None)
+    return process is not None and process.returncode is None
+
+
+def cancel_run(run_id: str) -> bool:
+    """Terminate a live run and mark it FAILED ("Cancelled by user").
+
+    Returns ``False`` and changes nothing when the run has no live process (it already
+    finished, failed, or was started by another API process): a COMPLETE or FAILED
+    record must never be rewritten by a late cancel.
+    """
+    if not is_live(run_id):
+        return False
+    process = _processes[run_id]
+    _cancelled.add(run_id)
+    try:
+        os.kill(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     _update_status(run_id, "FAILED", error_tail="Cancelled by user")
+    return True

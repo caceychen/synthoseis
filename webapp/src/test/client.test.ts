@@ -6,6 +6,7 @@ import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
   ApiError,
   cancelGeometryPreview,
+  deleteRun,
   exportParametersUrl,
   fetchCompare,
   fetchConfigRanges,
@@ -63,6 +64,16 @@ describe("review client", () => {
     fetchSpy.mockResolvedValueOnce(jsonResponse({ values: {}, unavailable: [] }));
     await inspectPoint("r1", 1, 2, 3);
     expect(lastCall()[0]).toBe("/api/runs/r1/inspect?i=1&j=2&k=3");
+  });
+
+  it("deleteRun surfaces the 409 'not running' message and status", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      jsonResponse({ detail: "Run 'r1' is not running (status COMPLETE); nothing to cancel.", status: "COMPLETE" }, 409)
+    );
+    const err = await deleteRun("r1").catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(409);
+    expect(err.message).toContain("status COMPLETE");
   });
 
   it("exportParametersUrl points at the download endpoint", () => {

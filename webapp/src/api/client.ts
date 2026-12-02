@@ -144,12 +144,15 @@ export async function submitRun(
   return sendJson("POST", "/api/runs", config);
 }
 
-/** Cancel (DELETE) a running simulation. */
+/**
+ * Cancel (DELETE) a running simulation.  A run that is no longer live is a 409
+ * whose message carries its current status (the run is left unchanged).
+ */
 export async function deleteRun(runId: string): Promise<void> {
   const res = await fetch(`${BASE}/api/runs/${encodeURIComponent(runId)}`, {
     method: "DELETE",
   });
-  if (!res.ok) throw new Error(`DELETE /api/runs/${runId}: ${res.status}`);
+  if (!res.ok) throw await toApiError(`DELETE /api/runs/${runId}`, res);
 }
 
 // ---------------------------------------------------------------------------
