@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -55,11 +56,15 @@ def api_compare_runs(
 @router.get("/api/runs/{run_id}/export/parameters")
 def api_export_parameters(run_id: str) -> Response:
     """Download the run's parameters as JSON (``Content-Disposition: attachment``)."""
-    data = review.export_parameters(_run_or_404(run_id))
+    run = _run_or_404(run_id)
+    data = review.export_parameters(run)
+    # New ids are validated at launch (a no-op here); ids recorded before that are
+    # sanitised so a quote/CR/LF can never break out of the header.
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", run["run_id"])[:64]
     return Response(
         content=json.dumps(data, indent=2, default=str),
         media_type="application/json",
-        headers={"Content-Disposition": f'attachment; filename="run_{run_id}_parameters.json"'},
+        headers={"Content-Disposition": f'attachment; filename="run_{safe_id}_parameters.json"'},
     )
 
 

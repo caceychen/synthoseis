@@ -35,6 +35,7 @@ import asyncio
 import json
 import pathlib
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -224,14 +225,21 @@ def api_get_run(run_id: str) -> dict:
     return run
 
 
-@app.post("/api/runs")
-async def api_create_run(config: SimulationConfig) -> dict:
+def _run_id_conflict(run_id: str, reason: str) -> JSONResponse:
+    """409 with a ``fields`` map (like 422s) so the launch form shows it under Run ID."""
+    msg = f"run_id '{run_id}' is already in use: {reason}. Choose another id or leave it empty."
+    return JSONResponse(status_code=409, content={"detail": msg, "fields": {"run_id": msg}})
+
+
+@app.post("/api/runs", response_model=None)
+async def api_create_run(config: SimulationConfig) -> dict | JSONResponse:
     """Validate config, persist a RUNNING record, and launch the subprocess.
 
     Beyond the schema, the same range / cross-field checks as
     ``POST /api/config/validate`` apply: violations return ``422`` with a ``fields`` map.
     ``seed`` is optional; if omitted one is drawn and recorded (returned here and stored in
     the run's config) so the run is reproducible and the summary can show it.
+    A ``run_id`` that is already in use returns ``409`` (``fields.run_id``) and writes nothing.
     """
     checked = validate_config(config.model_dump())
     if checked["errors"]:
@@ -245,17 +253,32 @@ async def api_create_run(config: SimulationConfig) -> dict:
     run_id = config.run_id or str(uuid.uuid4())
     seed = config.seed if config.seed is not None else secrets.randbelow(2**32)
 
-    # Write config JSON into the project folder
+    # A run id names files and folders: never reuse one (no config overwrite, no
+    # sqlite IntegrityError 500).  Checked before anything is written.
+    if get_run(run_id) is not None:
+        return _run_id_conflict(run_id, "a run with this id already exists")
+
+    # Write config JSON into the project folder (exclusive create: never overwrite)
     project_folder = pathlib.Path(config.project_folder)
     project_folder.mkdir(parents=True, exist_ok=True)
     config_path = project_folder / f"config_{run_id}.json"
     config_dict = config.to_config_json()
     config_dict["run_id"] = run_id
     config_dict["seed"] = seed
-    config_path.write_text(json.dumps(config_dict, indent=2))
+    try:
+        with open(config_path, "x") as fh:
+            fh.write(json.dumps(config_dict, indent=2))
+    except FileExistsError:
+        return _run_id_conflict(
+            run_id, f"{config_path} already exists (a run with this id was launched before)"
+        )
 
     # Insert RUNNING record
-    insert_run(run_id, json.dumps(config_dict))
+    try:
+        insert_run(run_id, json.dumps(config_dict))
+    except sqlite3.IntegrityError:  # lost a race with a concurrent request
+        config_path.unlink(missing_ok=True)
+        return _run_id_conflict(run_id, "a run with this id already exists")
 
     # Fire-and-forget — create_task schedules on the running event loop.
     # do not await so the HTTP response returns immediately.
