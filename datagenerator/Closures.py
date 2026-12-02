@@ -1,3 +1,4 @@
+import logging
 import os
 
 import numpy as np
@@ -16,6 +17,28 @@ from numpy.random import default_rng
 # 'import datagenerator.Closures' does not trigger the ~60-80 MB skimage
 # C-extension load.  See __init__ for the actual imports.
 from scipy.ndimage import minimum_filter, maximum_filter
+
+
+logger = logging.getLogger(__name__)
+
+
+def _thickness_or_nan(thicknesses, label, cfg):
+    """Return ``thicknesses`` unchanged, or ``[nan]`` (with a warning) if it is empty.
+
+    ``np.min``/``np.max`` raise ``ValueError`` on a zero-size array. Per-unit
+    thickness lists are only filled for layers that produce a closure, so on small
+    cubes they can legitimately be empty. NaN marks the statistic as "not available"
+    (never a misleading 0), and the condition is logged to the model-parameter log.
+    """
+    if len(thicknesses) > 0:
+        return thicknesses
+    msg = (
+        f"No {label.lower()} layers with closures in model: "
+        f"{label} unit thickness statistics are NaN"
+    )
+    logger.warning(msg)
+    cfg.write_to_logfile(msg)
+    return [np.nan]
 
 
 class Closures(Horizons, Geomodel):
@@ -655,15 +678,15 @@ class Closures(Horizons, Geomodel):
                     )
                 )
 
-        # TODO  handle case where avg_sand_thickness is zero-size array
-        try:
-            self.cfg.write_to_logfile(
-                f"Sand Unit Thickness (m): mean: {np.mean(avg_sand_thickness):.2f}, "
-                f"std: {np.std(avg_sand_thickness):.2f}, min: {np.nanmin(avg_sand_thickness):.2f}, "
-                f"max: {np.max(avg_sand_thickness):.2f}"
-            )
-        except:
-            print("No sands in model")
+        # Thickness stats are only accumulated for layers that yield a closure, so
+        # either list can be empty (e.g. small cubes); report NaN instead of crashing.
+        avg_sand_thickness = _thickness_or_nan(avg_sand_thickness, "Sand", self.cfg)
+        avg_shale_thickness = _thickness_or_nan(avg_shale_thickness, "Shale", self.cfg)
+        self.cfg.write_to_logfile(
+            f"Sand Unit Thickness (m): mean: {np.mean(avg_sand_thickness):.2f}, "
+            f"std: {np.std(avg_sand_thickness):.2f}, min: {np.nanmin(avg_sand_thickness):.2f}, "
+            f"max: {np.max(avg_sand_thickness):.2f}"
+        )
         self.cfg.write_to_logfile(
             f"Shale Unit Thickness (m): mean: {np.mean(avg_shale_thickness):.2f}, "
             f"std: {np.std(avg_shale_thickness):.2f}, min: {np.min(avg_shale_thickness):.2f}, "
