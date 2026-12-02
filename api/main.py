@@ -355,8 +355,9 @@ def api_manifest(project_folder: str | None = None) -> list:
     reflects the current state on disk).
 
     Without *project_folder* the endpoint falls back to the runs DB: it
-    collects unique output_folder values from COMPLETE runs and merges their
-    manifests (cached via overwrite=False).
+    collects the output_folder of every COMPLETE run and merges the manifest
+    entries of exactly those run folders (project folders are re-scanned, so a
+    stale manifest.json never hides a run).
     """
     import os as _os
     import sys as _sys
@@ -385,10 +386,11 @@ def api_manifest(project_folder: str | None = None) -> list:
         return entries
 
     # --- DB fallback ---------------------------------------------------------
-    runs = list_runs()
+    # runs.output_folder is the seismic__* run folder (not the project folder), so
+    # collect the folders of the COMPLETE runs and scan their projects once each.
+    run_dirs: list[pathlib.Path] = []
     seen_folders: set[str] = set()
-    entries: list = []
-    for run in runs:
+    for run in list_runs():
         if run.get("status") != "COMPLETE":
             continue
         raw_folder = run.get("output_folder")
@@ -398,12 +400,41 @@ def api_manifest(project_folder: str | None = None) -> list:
         if folder in seen_folders or not pathlib.Path(folder).exists():
             continue
         seen_folders.add(folder)
+        run_dirs.append(pathlib.Path(folder))
+    return _manifest_entries_for_run_dirs(run_dirs, strict=False)
+
+
+def _manifest_entries_for_run_dirs(run_dirs: list[pathlib.Path], *, strict: bool) -> list:
+    """Manifest entries for exactly these run folders.
+
+    ``generate_manifest`` scans a *project* folder for ``seismic__*`` children, whereas the run
+    manager records the run folder itself.  A ``seismic__*`` folder is therefore scanned through
+    its parent (always regenerated, so a stale ``manifest.json`` cannot hide a new run) and the
+    result is filtered to the requested folders; anything else is treated as a project folder
+    (legacy rows whose output_folder fell back to the project root).  The run folders found are
+    unlocked for ``/api/zarr`` like the project-folder scan does.
+    """
+    import sys as _sys
+    _sys.path.insert(0, str(REPO_ROOT))
+    from scripts.generate_manifest import generate_manifest
+
+    wanted: dict[pathlib.Path, set[str]] = {}
+    for d in run_dirs:
+        if zarr_access.RUN_FOLDER_RE.match(d.name):
+            wanted.setdefault(d.parent, set()).add(d.name)
+        else:
+            wanted.setdefault(d, set())  # empty set = every run under this project folder
+    entries: list = []
+    for project, names in wanted.items():
         try:
-            found = generate_manifest(folder, overwrite=False)
+            found = generate_manifest(str(project), overwrite=True)
         except Exception as exc:
-            print(f"WARNING: could not generate manifest for {folder}: {exc}")
+            if strict:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+            print(f"WARNING: could not generate manifest for {project}: {exc}")
             continue
-        zarr_access.register_run_dirs(pathlib.Path(folder) / str(e.get("folder", "")) for e in found)
+        found = [e for e in found if not names or e.get("folder") in names]
+        zarr_access.register_run_dirs(project / str(e.get("folder", "")) for e in found)
         entries.extend(found)
     return entries
 
@@ -419,17 +450,11 @@ def api_run_manifest(run_id: str) -> list:
         raise HTTPException(status_code=404, detail="output_folder not set for this run")
 
     import os as _os
-    import sys as _sys
-    _sys.path.insert(0, str(REPO_ROOT))
-    from scripts.generate_manifest import generate_manifest
 
     folder = str(pathlib.Path(_os.path.expanduser(raw_folder)).resolve())
     if not pathlib.Path(folder).exists():
         raise HTTPException(status_code=404, detail=f"output_folder does not exist: {folder}")
-    try:
-        return generate_manifest(folder, overwrite=False)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return _manifest_entries_for_run_dirs([pathlib.Path(folder)], strict=True)
 
 
 # ---------------------------------------------------------------------------

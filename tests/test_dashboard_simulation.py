@@ -214,7 +214,7 @@ def test_dashboard_api_run_lifecycle(
     1. POST /api/runs  →  {run_id, status: RUNNING}
     2. Poll GET /api/runs/{run_id} every 10 s until COMPLETE or FAILED.
     3. Assert status is COMPLETE.
-    4. Call GET /api/runs/{run_id}/manifest and assert it returns a JSON object.
+    4. Call GET /api/runs/{run_id}/manifest and assert it lists this run's arrays.
     """
     tmp = tmp_path_factory.mktemp("api_sim")
     base = live_server
@@ -263,6 +263,8 @@ def test_dashboard_api_run_lifecycle(
         f"{manifest_resp.text}"
     )
     manifest = manifest_resp.json()
-    assert isinstance(manifest, dict), (
-        f"Expected manifest to be a JSON object, got: {type(manifest)}"
+    assert isinstance(manifest, list), (
+        f"Expected manifest to be a JSON list of run entries, got: {type(manifest)}"
     )
+    assert [e["run_id"] for e in manifest] == [run_id], f"Expected exactly this run in the manifest: {manifest}"
+    assert manifest[0]["volumes"], "manifest entry lists no arrays"
