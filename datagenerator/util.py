@@ -1,4 +1,5 @@
 import os
+import shutil
 import logging
 import numpy as np
 
@@ -974,6 +975,34 @@ def hanflat3d(inarray3d, pctflat):
     return _b.reshape(inarray3d.shape) ** (1.0 / 3.0)
 
 
+def make_gif_from_screenshots(temp_folder, date_stamp, output_imagename, delay) -> bool:
+    """Assemble ``screenshot_<date_stamp>_*.png`` into an animated gif.
+
+    Runs ImageMagick ``convert`` (must be on ``$PATH``) with an argument list,
+    no shell, so folder names with spaces or shell metacharacters are safe.
+    Like the ``os.system`` call it replaces, a missing ``convert`` or a failing
+    conversion only prints a warning and returns False.
+    """
+    import glob
+    import subprocess
+
+    frames = sorted(glob.glob(os.path.join(temp_folder, f"screenshot_{date_stamp}_*.png")))
+    if not frames:
+        print(f"No screenshots found in {temp_folder}; gif not created")
+        return False
+    cmd = ["convert", "-delay", str(delay), *frames, "-loop", "0",
+           "-dispose", "previous", output_imagename]
+    try:
+        result = subprocess.run(cmd, check=False)
+    except OSError as exc:  # e.g. convert not installed
+        print(f"Could not run convert ({exc}); gif not created")
+        return False
+    if result.returncode != 0:
+        print(f"convert exited with code {result.returncode}; gif may be missing")
+        return False
+    return True
+
+
 def create_3D_qc_plot(
     cfg, seismic, brine, oil, gas, fault_segments, title_text, camera_steps=20
 ) -> None:
@@ -1290,9 +1319,9 @@ def create_3D_qc_plot(
     n_images4 = n_images3
     for icam in range(camera_steps // 6):
         fig_num = n_images3 + icam
-        os.system(
-            f"cp {cfg.temp_folder}/screenshot_{cfg.date_stamp}_{n_images3 - 1:03d}.png "
-            + f"{cfg.temp_folder}/screenshot_{cfg.date_stamp}_{fig_num:03d}.png"
+        shutil.copyfile(
+            f"{cfg.temp_folder}/screenshot_{cfg.date_stamp}_{n_images3 - 1:03d}.png",
+            f"{cfg.temp_folder}/screenshot_{cfg.date_stamp}_{fig_num:03d}.png",
         )
         n_images4 += 1
 
@@ -1300,9 +1329,8 @@ def create_3D_qc_plot(
     output_imagename = os.path.join(
         cfg.work_subfolder, f"qc_image_3d_{cfg.date_stamp}.gif"
     )
-    os.system(
-        f"convert -delay {delay} {cfg.temp_folder}/screenshot_{cfg.date_stamp}_*.png -loop 0 \
-          -dispose previous {output_imagename}"
+    make_gif_from_screenshots(
+        cfg.temp_folder, cfg.date_stamp, output_imagename, delay
     )
 
     vp.close()

@@ -13,6 +13,7 @@ import zarr
 import zarr.storage
 import subprocess
 
+from datagenerator._fsutil import chmod_recursive
 dir_name = os.path.dirname(__file__)
 CONFIG_PATH = os.path.abspath(os.path.join(dir_name, "../config/config_ht.json"))
 
@@ -189,11 +190,9 @@ class Parameters:
                     os.mkdir(folder)
                 except OSError:
                     pass
-        try:
-            os.system(f"chmod -R 777 {self.work_subfolder}")
-        except OSError:
+        failed = chmod_recursive(self.work_subfolder)
+        if failed:
             print(f"Could not chmod {self.work_subfolder}. Continuing...")
-            pass
 
     def write_key_file(self) -> None:
         """
