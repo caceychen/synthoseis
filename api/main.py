@@ -52,6 +52,7 @@ from api import run_manager
 from api.config import SimulationConfig
 from api.routes_config import router as config_router
 from api.routes_preview import router as preview_router
+from api.routes_review import router as review_router
 from api.run_manager import (
     get_run,
     init_db,
@@ -107,6 +108,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 
 app.include_router(config_router)
 app.include_router(preview_router)
+app.include_router(review_router)
 
 
 # ---------------------------------------------------------------------------
