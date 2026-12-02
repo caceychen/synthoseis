@@ -8,6 +8,7 @@ import numpy as np
 from numpy.random import default_rng
 import matplotlib.pyplot as plt
 
+from datagenerator._fsutil import chmod_recursive
 from datagenerator.Closures import Closures
 from datagenerator.Faults import Faults
 from datagenerator.Geomodels import Geomodel
@@ -122,10 +123,8 @@ def build_model(user_json: str, run_id, test_mode: int = None, rpm_factors=None,
     # Cleanup
     if getattr(p, 'cleanup_intermediates', True):
         shutil.rmtree(p.temp_folder, ignore_errors=True)
-    try:
-        os.system(f"chmod -R 777 {p.work_subfolder}")
-    except OSError:
-        pass
+    # Make the run folder usable by collaborators (was `chmod -R 777` via a shell)
+    chmod_recursive(p.work_subfolder)
 
     # Change back to original directory for next run
     os.chdir(p.current_dir)

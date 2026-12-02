@@ -14,6 +14,8 @@
 ########################################################################
 
 import os
+import shutil
+import subprocess
 import numpy as np
 from datetime import datetime
 from datagenerator.util import import_matplotlib
@@ -258,39 +260,50 @@ def run_fluvsim(nx=100, ny=100, maxthickness=50, work_folder=None, quiet=True):
     code_dir = os.path.join(os.path.abspath(os.path.dirname(__file__)))
     code_file = os.path.join(code_dir, "fluvsim.f90")
     workfolder_code_file = os.path.join(work_folder, "fluvsim.f90")
-    os.system("cp " + code_file + " " + workfolder_code_file)
+    # No shell: paths are passed as arguments/arguments to os & shutil calls.
     try:
-        workfolder_output = os.path.abspath(os.path.join(work_folder, "output"))
-        os.system("mkdir -p " + workfolder_output)
+        shutil.copyfile(code_file, workfolder_code_file)
+    except OSError:  # e.g. work_folder is the code dir (same file); `cp` only warned
+        pass
+    workfolder_output = os.path.abspath(os.path.join(work_folder, "output"))
+    try:
+        os.makedirs(workfolder_output, exist_ok=True)
     except OSError:
         pass
     os.chdir(work_folder)
     fortran_code_file = os.path.abspath(os.path.join(work_folder, "fluvsim.f90"))
     compiled_fortran_code_file = "./fluvsim.o"
-    return_code_2 = os.system(
-        "gfortran " + fortran_code_file + " -o " + compiled_fortran_code_file
-    )
+    try:
+        return_code_2 = subprocess.run(
+            ["gfortran", fortran_code_file, "-o", compiled_fortran_code_file],
+            check=False,
+        ).returncode
+    except OSError:  # gfortran not installed
+        return_code_2 = 127
     if return_code_2 != 0:
         print("...retrieving fluvsim.o from code repository....")
-        os.system(
-            "cp -p "
-            + os.path.join(code_dir, "fluvsim2.o")
-            + " "
-            + compiled_fortran_code_file
-        )
+        try:
+            shutil.copy2(os.path.join(code_dir, "fluvsim2.o"), compiled_fortran_code_file)
+        except OSError as exc:
+            print(f"Could not retrieve fluvsim2.o: {exc}")
 
     # create params file
     create_fluvsim_params(
         nx=nx, ny=ny, maxthickness=maxthickness, work_folder=work_folder
     )
 
-    # run fluvsim
+    # run fluvsim, stdout+stderr to fluvsim_output.txt
     os.chdir(work_folder)
-    os.system(
-        compiled_fortran_code_file
-        + "&>"
-        + os.path.join(work_folder, "fluvsim_output.txt")
-    )
+    with open(os.path.join(work_folder, "fluvsim_output.txt"), "w") as out:
+        try:
+            subprocess.run(
+                [compiled_fortran_code_file],
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        except OSError as exc:
+            print(f"Could not run {compiled_fortran_code_file}: {exc}")
 
     # read fluvsim.out ascii file into numpy array
     facies = read_fluvsim_output(nx, ny, maxthickness, work_folder=work_folder)
