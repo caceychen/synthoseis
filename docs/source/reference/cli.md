@@ -12,7 +12,7 @@ uv run python main.py [OPTIONS]
 |------|------|---------|-------------|
 | `--config` | path | required unless `--recipe` | JSON config file. |
 | `--num_runs` | int | `1` | Number of independent models to generate. |
-| `--run_id` | str | `None` | Label appended to the output directory name. |
+| `--run_id` | str | `None` | Label appended to the output directory name. Aliases `-r` and `--r` (kept so `--r` is not ambiguous with `--recipe`). |
 | `--test_mode` | int | `None` | Shrink the cube to N × N (must be ≥ 50). |
 | `--seed` | int | `None` | Fix the random seed for reproducibility. With `--recipe`, overrides the recipe's `seed`. |
 | `--recipe` | path | `None` | Recipe YAML (see `recipes/README.md`) instead of `--config`: resolved onto its reference config, plan printed, then built after confirmation. Cannot be combined with `--config`. |

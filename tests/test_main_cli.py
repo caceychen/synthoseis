@@ -79,6 +79,35 @@ def test_default_rpm_factors_matches_legacy_draws():
         assert main.default_rpm_factors(seed) == _legacy_calls("c", 1, None, None, seed)[0][1]["rpm_factors"]
 
 
+@pytest.mark.parametrize("argv, dest, value", [
+    # ``--r`` was the unique prefix of ``--run_id`` before ``--recipe`` existed;
+    # it is now an explicit alias so it is not ambiguous.
+    (["--r", "X"], "run_id", "X"),
+    (["--r=X"], "run_id", "X"),
+    (["-r", "X"], "run_id", "X"),
+    (["--ru", "X"], "run_id", "X"),
+    (["--run_id=X"], "run_id", "X"),
+    (["--re", "r.yaml"], "recipe", "r.yaml"),
+    (["--rec", "r.yaml"], "recipe", "r.yaml"),
+    (["--conf", "c.json"], "config_file", "c.json"),
+    (["--seed", "3"], "seed", 3),
+    (["--se", "3"], "seed", 3),
+])
+def test_option_prefixes_resolve(argv, dest, value):
+    args = main.build_arg_parser().parse_args(argv)
+    assert getattr(args, dest) == value
+    others = {"run_id": None, "recipe": None, "config_file": None, "seed": None}
+    others.pop(dest)
+    assert all(getattr(args, k) == v for k, v in others.items())
+
+
+def test_run_id_alias_does_not_change_dest_or_printout(recorded, capsys):
+    main.main(["-c", "cfg.json", "--r", "abc", "-s", "1"])
+    assert recorded[0][0] == ("cfg.json", "abc", None)
+    out = capsys.readouterr().out
+    assert "* run_id: abc" in out and "* r:" not in out
+
+
 @pytest.mark.parametrize("argv, message", [
     ([], "the following arguments are required: -c/--config_file"),
     (["-s", "3"], "the following arguments are required: -c/--config_file"),
