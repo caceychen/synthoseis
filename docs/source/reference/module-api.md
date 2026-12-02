@@ -44,6 +44,10 @@ Auto-generated from source docstrings.
 .. automodule:: datagenerator.util
    :members:
    :undoc-members: False
+
+.. automodule:: datagenerator.wedge
+   :members:
+   :undoc-members: False
 ```
 
 ## `rockphysics`
