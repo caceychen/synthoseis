@@ -165,13 +165,15 @@ fire several `POST`s with `seed`, `seed+1`, … (the queue runs two at a time).
   1–20, cube `[50–2000, 50–2000, 200–5000]`, angles 0–89° (1–5 of them), faults 0–20/0–30,
   `thickness_min` 1–20 / `thickness_max` 2–50, sand fraction 0.01–1, SNR 0–20 dB, low-cut 1–20 Hz,
   high-cut 20–100 Hz, column height 10–1000, closure voxels 100–10000, …
-* **Cross-field rules**, attributed to the field to edit: `max_number_faults ≥ min_number_faults`,
+* **Cross-field rules**, attributed to the field to edit: `max_number_faults > min_number_faults`
+  (equal values are an error: the count is drawn with `rng.integers(min, max)`, max exclusive, which
+  raises `low >= high`; use `max = min + 1` for exactly `min` faults),
   `thickness_min < thickness_max`, `sand_layer_fraction.min < .max`, `seabed_min_depth[0] < [1]`,
   ordered low/high pairs, SNR `min ≤ mode ≤ max`.
 * `project` must be an RPM known to `select_rpm` (the run would `sys.exit` otherwise).
-* **Warnings** (legal but known to bite, from `Parameters._fault_settings`): `min == max` faults
-  and `max ≤ 5` can make a run fail (`rng.integers(n, n)` / `integers(5, max)`); a missing
-  `work_folder` makes the pipeline silently use `/tmp`.
+* **Warnings** (legal but known to bite, from `Parameters._fault_settings`): `max ≤ 5` faults can
+  make a run fail (the stair-case mode draws `integers(5, max)`); a missing `work_folder` makes the
+  pipeline silently use `/tmp`.
 
 `POST /api/runs` runs the same checks and returns 422 + `fields` for errors; `warnings` come back in
 its 200 response. It also accepts an optional `seed`; if omitted the API draws one, stores it in the
