@@ -366,25 +366,64 @@ def lsq(x, y, axis=-1):
     return intercept, slope, r
 
 
-def compute_intercept_gradient(angles_deg, seismic_data):
+#: Default working-set size of :func:`compute_intercept_gradient`, in input
+#: samples per chunk (all angles). Each chunk creates a few float64
+#: temporaries of this many samples (~32 MiB each), instead of temporaries of
+#: the whole 4-D angle volume.
+AVA_FIT_CHUNK_SAMPLES = 2 ** 22
+
+
+def _shuey_fit(sin2_angles, seismic_data):
+    """Intercept/gradient of one block (the former whole-volume body)."""
+    # The divide-by-zero / invalid warnings on flat traces are expected; their
+    # NaN results are mapped to 0 below (same values as without errstate).
+    with np.errstate(divide="ignore", invalid="ignore"):
+        intercept, slope, _ = lsq(sin2_angles, seismic_data, axis=0)
+    intercept = np.nan_to_num(intercept, nan=0.0, posinf=0.0, neginf=0.0)
+    slope = np.nan_to_num(slope, nan=0.0, posinf=0.0, neginf=0.0)
+    return intercept.astype(np.float32, copy=False), slope.astype(np.float32, copy=False)
+
+
+def compute_intercept_gradient(angles_deg, seismic_data, chunk_inlines=None):
     """Shuey two-term intercept and gradient of an angle volume.
 
     Fits ``R(theta) = A + B sin^2(theta)`` along axis 0 of ``seismic_data``
     (shape ``(n_angles, ...)``). Traces with zero variance (e.g. muted
     samples) give NaN in the fit and are returned as 0. Output is float32.
+
+    The fit is computed ``chunk_inlines`` inlines (axis 1) at a time into
+    preallocated float32 outputs, so peak memory is the outputs plus the
+    float64 temporaries of one chunk. Every output sample is reduced over
+    axis 0 independently, so the result is bit-identical to fitting the whole
+    volume at once. ``None`` picks the chunk from :data:`AVA_FIT_CHUNK_SAMPLES`.
     """
+    if chunk_inlines is not None and (
+        isinstance(chunk_inlines, bool) or not isinstance(chunk_inlines, (int, np.integer))
+        or chunk_inlines < 1
+    ):
+        raise ValueError(f"chunk_inlines must be a positive integer, got {chunk_inlines!r}")
+    seismic_data = np.asarray(seismic_data)
     incident_angles = np.asarray(angles_deg, dtype=np.float64)
     incident_angles = np.sin(incident_angles * np.pi / 180.0) ** 2
-    reshape = (len(incident_angles),) + (1,) * (np.asarray(seismic_data).ndim - 1)
+    reshape = (len(incident_angles),) + (1,) * (seismic_data.ndim - 1)
     incident_angles = incident_angles.reshape(reshape)
 
-    # The divide-by-zero / invalid warnings on flat traces are expected; their
-    # NaN results are mapped to 0 below (same values as without errstate).
-    with np.errstate(divide="ignore", invalid="ignore"):
-        intercept, slope, _ = lsq(incident_angles, seismic_data, axis=0)
-    intercept = np.nan_to_num(intercept, nan=0.0, posinf=0.0, neginf=0.0)
-    slope = np.nan_to_num(slope, nan=0.0, posinf=0.0, neginf=0.0)
-    return intercept.astype(np.float32, copy=False), slope.astype(np.float32, copy=False)
+    if seismic_data.ndim < 2:
+        return _shuey_fit(incident_angles, seismic_data)
+
+    n_inlines = seismic_data.shape[1]
+    if chunk_inlines is None:
+        per_inline = seismic_data.shape[0] * int(np.prod(seismic_data.shape[2:]))
+        chunk_inlines = max(1, AVA_FIT_CHUNK_SAMPLES // max(per_inline, 1))
+    if chunk_inlines >= n_inlines:
+        # One chunk covers the volume: no preallocated outputs needed.
+        return _shuey_fit(incident_angles, seismic_data)
+    intercept = np.empty(seismic_data.shape[1:], dtype=np.float32)
+    gradient = np.empty(seismic_data.shape[1:], dtype=np.float32)
+    for start in range(0, n_inlines, chunk_inlines):
+        block = slice(start, start + chunk_inlines)
+        intercept[block], gradient[block] = _shuey_fit(incident_angles, seismic_data[:, block])
+    return intercept, gradient
 
 
 # ---------------------------------------------------------------------------
