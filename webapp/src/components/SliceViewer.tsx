@@ -37,7 +37,7 @@ interface SliceViewerProps {
 
 const NO_OVERLAYS: OverlaySpec[] = [];
 
-export default function SliceViewer({
+function SliceViewer({
   folderPath,
   volume,
   sliceType,
@@ -63,6 +63,13 @@ export default function SliceViewer({
     [overlays]
   );
   const ov = useSlices(requests, sliceType, sliceIndex);
+  const overlayData: OverlayData[] = React.useMemo(
+    () =>
+      overlays
+        .filter((o) => ov.slices[o.id])
+        .map((o) => ({ id: o.id, label: o.label, color: o.color, ...ov.slices[o.id] })),
+    [overlays, ov.slices]
+  );
 
   if (loading) {
     return (
@@ -82,9 +89,6 @@ export default function SliceViewer({
     );
   }
 
-  const overlayData: OverlayData[] = overlays
-    .filter((o) => ov.slices[o.id])
-    .map((o) => ({ id: o.id, label: o.label, color: o.color, ...ov.slices[o.id] }));
   const overlayErrors = Object.entries(ov.errors);
 
   return (
@@ -117,3 +121,6 @@ export default function SliceViewer({
     </div>
   );
 }
+
+/** Memoised so parent state changes that do not affect the slice skip re-rendering it. */
+export default React.memo(SliceViewer);
