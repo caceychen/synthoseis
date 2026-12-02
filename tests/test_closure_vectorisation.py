@@ -226,3 +226,142 @@ def test_bbox_returns_none_when_empty():
     labels = np.zeros((10, 10, 10), dtype=np.int32)
     fault = np.zeros_like(labels, dtype=np.float32)
     assert bbox_for_label_and_fault(labels, 7, fault, 0.0) is None
+
+
+# --------------------------------------------------------------------------- #
+# Wiring parity: the methods on ``Closures`` itself (not just the helpers)
+# --------------------------------------------------------------------------- #
+
+import contextlib  # noqa: E402
+import io  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from numpy.random import default_rng  # noqa: E402
+
+import datagenerator.Closures as closures_mod  # noqa: E402
+from datagenerator.Closures import Closures  # noqa: E402
+
+
+def _original_assign_fluid_types(self, label_values, labels_clean):
+    """Verbatim pre-wiring ``Closures.assign_fluid_types`` (prints removed).
+
+    Kept as the test oracle for the vectorised path.
+    """
+    _brine_closures = (labels_clean * 0.0).astype("uint8")
+    _oil_closures = (labels_clean * 0.0).astype("uint8")
+    _gas_closures = (labels_clean * 0.0).astype("uint8")
+
+    fluid_type_code = self.rng.integers(3, size=labels_clean.max() + 1)
+
+    _closure_segments = self.closure_segments[:]
+    for i in range(1, labels_clean.max() + 1):
+        if i in label_values:
+            if fluid_type_code[i] == 0:
+                _brine_closures[
+                    np.logical_and(labels_clean == i, _closure_segments > 0)
+                ] = 1
+            elif fluid_type_code[i] == 1:
+                _oil_closures[labels_clean == i] = 1
+            elif fluid_type_code[i] == 2:
+                _gas_closures[labels_clean == i] = 1
+    return _oil_closures, _gas_closures, _brine_closures
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.int64, np.uint8])
+@pytest.mark.parametrize("drop_label", [None, 2])
+@pytest.mark.parametrize("seed", [0, 1, 42, 2024])
+def test_closures_assign_fluid_types_matches_original_loop(seed, drop_label, dtype):
+    labels = _make_labels(seed=seed, n_labels=9).astype(dtype)
+    closure_segments = (labels > 0).astype(np.uint8)
+    closure_segments[labels == 3] = 0  # exercise the brine gate
+    all_values = list(range(1, int(labels.max()) + 1))
+    label_values = [v for v in all_values if v != drop_label]
+
+    new = SimpleNamespace(rng=default_rng(seed), closure_segments=closure_segments)
+    old = SimpleNamespace(rng=default_rng(seed), closure_segments=closure_segments)
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = Closures.assign_fluid_types(new, label_values, labels)
+    want = _original_assign_fluid_types(old, label_values, labels)
+
+    for g, w in zip(got, want):
+        assert g.dtype == w.dtype == np.uint8
+        np.testing.assert_array_equal(g, w)
+    # identical RNG consumption: the next draw must match
+    assert new.rng.integers(1_000_000) == old.rng.integers(1_000_000)
+
+
+def test_closures_assign_fluid_types_no_labels():
+    labels = np.zeros((6, 6, 6), dtype=np.int32)
+    new = SimpleNamespace(rng=default_rng(5), closure_segments=labels.astype(np.uint8))
+    old = SimpleNamespace(rng=default_rng(5), closure_segments=labels.astype(np.uint8))
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = Closures.assign_fluid_types(new, [], labels)
+    want = _original_assign_fluid_types(old, [], labels)
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(g, w)
+    assert new.rng.integers(1_000_000) == old.rng.integers(1_000_000)
+
+
+def _grow_to_fault2_stub(shape=(24, 24, 40), min_voxels=40, two_blocks=False):
+    from skimage import measure
+
+    seg = np.zeros(shape, dtype=np.float32)
+    seg[5:11, 5:11, 12:16] = 1  # large closure (144 voxels)
+    seg[16:18, 16:18, 12:14] = 2  # small closure (8 voxels): removed
+    throw = np.zeros(shape, dtype=np.float32)
+    if two_blocks:
+        throw[:, 13:, :] = 7.0
+    faults = SimpleNamespace(
+        faulted_age_volume=np.full(shape, 5.0, dtype=np.float32),
+        faulted_net_to_gross=np.ones(shape, dtype=np.float32),
+        faulted_lithology=np.ones(shape, dtype=np.float32),
+        max_fault_throw=throw,
+    )
+    stub = SimpleNamespace(
+        closure_segments=seg,
+        faults=faults,
+        cfg=SimpleNamespace(
+            closure_min_voxels=min_voxels, write_to_logfile=lambda *a, **k: None
+        ),
+        _measure=measure,
+        grow_lateral=Closures.grow_lateral,
+        grow_upward=Closures.grow_upward,
+        grow_downward=Closures.grow_downward,
+    )
+    return stub, (seg > 0).astype(np.float32)
+
+
+@pytest.mark.parametrize("two_blocks", [False, True])
+@pytest.mark.parametrize("remove_small", [True, False])
+def test_grow_to_fault2_bincount_sites_match_per_label_scans(
+    monkeypatch, remove_small, two_blocks
+):
+    """Every ``bincount_label_sizes`` call made by ``grow_to_fault2`` must equal
+    the per-label ``a[a == x].size`` scans it replaced, for the labels used."""
+    calls = []
+    real = closures_mod.bincount_label_sizes
+
+    def spy(arr):
+        out = real(arr)
+        calls.append((np.array(arr, copy=True), out))
+        return out
+
+    monkeypatch.setattr(closures_mod, "bincount_label_sizes", spy)
+    stub, closures = _grow_to_fault2_stub(two_blocks=two_blocks)
+    with contextlib.redirect_stdout(io.StringIO()) as buf:
+        result = Closures.grow_to_fault2(stub, closures, remove_small_closures=remove_small)
+
+    assert calls, "grow_to_fault2 never reached the bincount helper"
+    for arr, sizes in calls:
+        for x in np.unique(arr):
+            assert sizes[int(x)] == arr[arr == x].size
+    printed = [
+        int(line.split(": ")[1])
+        for line in buf.getvalue().splitlines()
+        if line.startswith("Voxel_Sizes")
+    ]
+    assert printed == [int((stub.closure_segments == x).sum()) for x in (1.0, 2.0)]
+    assert result.shape == stub.closure_segments.shape
+    if remove_small:
+        assert not np.any(result == 2)  # small closure dropped, as before
+        assert np.any(result == 1)

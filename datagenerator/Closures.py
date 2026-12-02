@@ -4,6 +4,8 @@ import numpy as np
 from datagenerator.Horizons import Horizons
 from datagenerator.Geomodels import Geomodel
 from datagenerator._closures_vectorised import (
+    assign_fluid_types_vectorised,
+    bincount_label_sizes,
     closure_size_filter_sizes,
     relabel_consecutive,
     parse_closure_codes_vectorised,
@@ -1667,34 +1669,30 @@ class Closures(Horizons, Geomodel):
             labels_clean.min(),
             labels_clean.max(),
         )
-        _brine_closures = (labels_clean * 0.0).astype("uint8")
-        _oil_closures = (labels_clean * 0.0).astype("uint8")
-        _gas_closures = (labels_clean * 0.0).astype("uint8")
-
+        # The RNG draw is unchanged (one integers() call of the same size), so
+        # default output is bit-identical to the per-label loop this replaced.
         fluid_type_code = self.rng.integers(3, size=labels_clean.max() + 1)
 
-        _closure_segments = self.closure_segments[:]
+        # one bincount pass replaces a full-cube scan per label (diagnostic print)
+        _label_sizes = bincount_label_sizes(labels_clean)
         for i in range(1, labels_clean.max() + 1):
-            voxel_count = labels_clean[labels_clean == i].size
+            voxel_count = int(_label_sizes[i])
             if voxel_count > 0:
                 print(f"Voxel Count: {voxel_count}\tFluid type: {fluid_type_code[i]}")
-            # not in closure = 0
-            # closure with brine filled reservoir fluid_type_code = 1
-            # closure with oil filled reservoir fluid_type_code = 2
-            # closure with gas filled reservoir fluid_type_code = 3
-            if i in label_values:
-                if fluid_type_code[i] == 0:
-                    # brine: change labels_clean contents to fluid_type_code = 1 (same as background)
-                    _brine_closures[
-                        np.logical_and(labels_clean == i, _closure_segments > 0)
-                    ] = 1
-                elif fluid_type_code[i] == 1:
-                    # oil: change labels_clean contents to fluid_type_code = 2
-                    _oil_closures[labels_clean == i] = 1
-                elif fluid_type_code[i] == 2:
-                    # gas: change labels_clean contents to fluid_type_code = 3
-                    _gas_closures[labels_clean == i] = 1
-        return _oil_closures, _gas_closures, _brine_closures
+
+        # Only labels listed in label_values are assigned a fluid (as before);
+        # code -1 matches none of brine(0)/oil(1)/gas(2).
+        _allowed = np.zeros(fluid_type_code.size, dtype=bool)
+        _lv = np.asarray(label_values, dtype=np.int64).ravel()
+        _allowed[_lv[(_lv > 0) & (_lv < fluid_type_code.size)]] = True
+        _lut = np.where(_allowed, fluid_type_code, -1)
+
+        _closure_segments = self.closure_segments[:]
+        # not in closure = 0
+        # brine: fluid_type_code 0 (gated by closure_segments > 0)
+        # oil:   fluid_type_code 1
+        # gas:   fluid_type_code 2
+        return assign_fluid_types_vectorised(labels_clean, _closure_segments, _lut)
 
     def remove_small_objects(self, labels, min_filter=True):
         try:
@@ -2099,8 +2097,10 @@ class Closures(Horizons, Geomodel):
         print("    ... grow_to_fault2: faulted_closures = ", labels_clean_list)
 
         # TODO remove this once small closures are found and fixed
+        # one bincount pass replaces a full-cube scan per label
+        _cs_sizes = bincount_label_sizes(self.closure_segments[:])
         voxel_sizes = [
-            self.closure_segments[self.closure_segments[:] == i].size
+            int(_cs_sizes[int(i)]) if int(i) < _cs_sizes.size else 0
             for i in labels_clean_list
         ]
         for _v in voxel_sizes:
@@ -2261,9 +2261,13 @@ class Closures(Horizons, Geomodel):
                 initial_closures, connectivity=2, background=0
             )
             _grown_labels = self._measure.label(labels_clean, connectivity=2, background=0)
+            # one bincount per volume replaces two full-cube scans per label
+            _initial_sizes = bincount_label_sizes(_initial_labels)
+            _grown_sizes = bincount_label_sizes(_grown_labels)
             for x in np.unique(_grown_labels):
-                size_initial = _initial_labels[_initial_labels == x].size
-                size_grown = _grown_labels[_grown_labels == x].size
+                xi = int(x)
+                size_initial = int(_initial_sizes[xi]) if xi < _initial_sizes.size else 0
+                size_grown = int(_grown_sizes[xi]) if xi < _grown_sizes.size else 0
                 print(f"Size before editing: {size_initial}")
                 print(f"Size after editing: {size_grown}")
                 if size_grown < self.cfg.closure_min_voxels:
@@ -2711,8 +2715,10 @@ class Intersect3D(Closures):
         print("    ... grow_to_fault2: faulted_closures = ", labels_clean_list)
 
         # fixme remove this once small closures are found and fixed
+        # one bincount pass replaces a full-cube scan per label
+        _cs_sizes = bincount_label_sizes(self.closure_segments)
         voxel_sizes = [
-            self.closure_segments[self.closure_segments == i].size
+            int(_cs_sizes[int(i)]) if int(i) < _cs_sizes.size else 0
             for i in labels_clean_list
         ]
         for _v in voxel_sizes:
@@ -2863,14 +2869,18 @@ class Intersect3D(Closures):
 
         # Set small closures to 0 after growth
         _grown_labels = self._measure.label(labels_clean, connectivity=2, background=0)
+        # one bincount replaces a full-cube scan per label
+        _grown_sizes = bincount_label_sizes(_grown_labels)
         for x in np.unique(_grown_labels):
-            size = _grown_labels[_grown_labels == x].size
+            size = int(_grown_sizes[int(x)]) if int(x) < _grown_sizes.size else 0
             print(f"Size before editing: {size}")
             if size < self.cfg.closure_min_voxels:
                 labels_clean[_grown_labels == x] = 0.0
-        for x in np.unique(labels_clean):
-            size = labels_clean[labels_clean == x].size
-            print(f"Size after editing: {size}")
+        # labels_clean may hold negative ids (non-converged closures are set to
+        # -id), which bincount rejects, so use np.unique counts here.
+        _after_vals, _after_counts = np.unique(labels_clean, return_counts=True)
+        for x, size in zip(_after_vals, _after_counts):
+            print(f"Size after editing: {int(size)}")
 
         return labels_clean
 
