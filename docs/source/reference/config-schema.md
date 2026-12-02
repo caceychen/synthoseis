@@ -73,9 +73,9 @@ seed. Validation (clear `ValueError` at start-up):
 
 - `min_number_faults` and `max_number_faults` must be integers.
 - `min_number_faults >= 1` and `min_number_faults <= max_number_faults`.
-- `stair_case` and `horst_and_graben` need at least 2 faults. If one of those
-  modes is drawn and `max_number_faults < 2`, the run stops with an error that
-  asks you to raise `max_number_faults`.
+- `max_number_faults >= 2`: the `stair_case` and `horst_and_graben` modes need
+  at least 2 faults, so a smaller maximum is rejected up front (whatever mode
+  the seed would draw).
 
 Mode-specific fault throw ranges are unchanged.
 
@@ -126,7 +126,7 @@ timestamps, so identical runs give identical metadata.
 
 - `thickness_min` must be strictly less than `thickness_max`.
 - `min_number_faults` must be ≤ `max_number_faults`.
-- With `fault_count_from_config: true`, `min_number_faults` must also be ≥ 1.
+- With `fault_count_from_config: true`, `min_number_faults` must also be ≥ 1 and `max_number_faults` ≥ 2.
 - All `cube_shape` dimensions must be positive.
 - `sand_layer_fraction.min` must be less than `sand_layer_fraction.max`.
 

@@ -103,15 +103,38 @@ def test_flag_must_be_boolean(tmp_path, bad):
         p.setup_model(seed=1)
 
 
-def test_run_metadata_only_mentions_flag_when_enabled():
-    base = dict(effective_seed=1, test_mode=None, parameters_json={}, seed_global_numpy_rng=False,
-                fault_count_from_config=False)
-    off = build_run_metadata(SimpleNamespace(**base), {})
-    absent = build_run_metadata(SimpleNamespace(**{k: v for k, v in base.items()}), {})
-    on = build_run_metadata(SimpleNamespace(**base, ava_labels=True), {})
-    assert "ava_labels" not in off and off == absent
+#: Top-level run-metadata keys of a default (legacy) run.
+_DEFAULT_META_KEYS = {
+    "schema_version", "seed", "seed_entropy", "seed_source", "seed_global_numpy_rng",
+    "fault_count_from_config", "run_args", "config", "versions",
+}
+
+
+def test_run_metadata_only_mentions_flag_when_enabled(tmp_path):
+    from datagenerator.Parameters import Parameters
+
+    def meta(**overrides):
+        p = Parameters(_config(tmp_path, **overrides), test_mode=50)
+        p.setup_model(seed=5)
+        return p, build_run_metadata(p, {"seed": 5})
+
+    p_absent, absent = meta()                   # key not in the config at all
+    p_off, off = meta(ava_labels=False)         # explicitly false
+    p_on, on = meta(ava_labels=True)
+    assert "ava_labels" not in p_absent.parameters_json
+    assert (p_absent.ava_labels, p_off.ava_labels, p_on.ava_labels) == (False, False, True)
+
+    # off / absent: exactly the legacy key set, no ava_labels key
+    assert set(absent) == _DEFAULT_META_KEYS
+    assert set(off) == _DEFAULT_META_KEYS
+    # on: one extra key, True, and the config records the flag
+    assert set(on) == _DEFAULT_META_KEYS | {"ava_labels"}
     assert on["ava_labels"] is True
-    assert {k: v for k, v in on.items() if k != "ava_labels"} == off
+    assert on["config"]["ava_labels"] is True and off["config"]["ava_labels"] is False
+    # everything else is the same run description
+    for key in ("seed", "seed_entropy", "seed_source", "seed_global_numpy_rng",
+                "fault_count_from_config", "run_args", "versions"):
+        assert on[key] == off[key] == absent[key], key
 
 
 def test_api_config_and_example_json_default_off():

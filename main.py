@@ -186,7 +186,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-n", "--num_runs", help="Number of models to create", default=1, type=int
     )
-    parser.add_argument("-r", "--run_id", help="Run ID", default=None)
+    # ``--r`` was the unique prefix of ``--run_id`` before ``--recipe`` was
+    # added; register it explicitly (exact matches win over prefixes) so
+    # existing ``--r X`` invocations keep working instead of being ambiguous.
+    parser.add_argument("-r", "--run_id", "--r", help="Run ID", default=None)
     parser.add_argument("-s", "--seed", help="Random seed for reproducibility", default=None, type=int)
     # Opt-in recipe entry point (datagenerator/recipe). Without --recipe these
     # do nothing and the -c path is exactly the legacy one.

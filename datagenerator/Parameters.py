@@ -27,8 +27,10 @@ def validate_fault_count_config(min_faults, max_faults) -> None:
     Raises
     ------
     ValueError
-        If either value is not an integer, ``min_faults < 1`` or
-        ``min_faults > max_faults``.
+        If either value is not an integer, ``min_faults < 1``,
+        ``max_faults < 2`` (the ``stair_case`` and ``horst_and_graben`` fault
+        modes need at least two faults; rejecting it here makes the failure
+        independent of which mode the seed draws) or ``min_faults > max_faults``.
     """
     for name, value in (
         ("min_number_faults", min_faults),
@@ -43,6 +45,12 @@ def validate_fault_count_config(min_faults, max_faults) -> None:
         raise ValueError(
             "min_number_faults must be >= 1 when fault_count_from_config is true, "
             f"got {min_faults}"
+        )
+    if max_faults < 2:
+        raise ValueError(
+            "max_number_faults must be >= 2 when fault_count_from_config is true "
+            "(the stair_case and horst_and_graben fault modes need at least 2 "
+            f"faults), got {max_faults}"
         )
     if min_faults > max_faults:
         raise ValueError(
@@ -889,6 +897,8 @@ class Parameters:
         bounds are ignored. Same number of RNG draws (one) per call.
         ``min_required`` is the smallest count the fault builder supports for the
         mode (stair_case and horst_and_graben fail with a single fault).
+        ``validate_fault_count_config`` already rejects ``max_number_faults < 2``
+        when the flag is on; the check below is kept as a second line of defence.
         """
         if getattr(self, "fault_count_from_config", False):
             low = max(self.min_number_faults, min_required)

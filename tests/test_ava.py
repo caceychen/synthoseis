@@ -179,6 +179,122 @@ def test_lsq_matches_polyfit():
         assert r[t] == pytest.approx(np.corrcoef(x, y[:, t])[0, 1], rel=1e-9)
 
 
+def _old_lsq(x, y, axis=-1):
+    """Verbatim copy of ``lsq`` as used by the pre-chunking implementation."""
+    r = np.sum(x * y, axis=axis) - np.sum(x, axis=axis) * np.sum(y, axis=axis) / y.shape[axis]
+    r /= np.sqrt(
+        (np.sum(x ** 2, axis=axis) - np.sum(x, axis=axis) ** 2 / y.shape[axis])
+        * (np.sum(y ** 2, axis=axis) - np.sum(y, axis=axis) ** 2 / y.shape[axis])
+    )
+
+    slope = r * y.std(axis=axis) / x.std(axis=axis)
+    intercept = y.mean(axis=axis) - slope * x.mean(axis=axis)
+    return intercept, slope, r
+
+
+def _old_compute_intercept_gradient(angles_deg, seismic_data):
+    """Test oracle: verbatim copy of the former whole-volume implementation
+    (several full float64 temporaries of the input's size)."""
+    incident_angles = np.asarray(angles_deg, dtype=np.float64)
+    incident_angles = np.sin(incident_angles * np.pi / 180.0) ** 2
+    reshape = (len(incident_angles),) + (1,) * (np.asarray(seismic_data).ndim - 1)
+    incident_angles = incident_angles.reshape(reshape)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        intercept, slope, _ = _old_lsq(incident_angles, seismic_data, axis=0)
+    intercept = np.nan_to_num(intercept, nan=0.0, posinf=0.0, neginf=0.0)
+    slope = np.nan_to_num(slope, nan=0.0, posinf=0.0, neginf=0.0)
+    return intercept.astype(np.float32, copy=False), slope.astype(np.float32, copy=False)
+
+
+def _random_angle_data(seed, shape, dtype):
+    rng = default_rng(seed)
+    data = (rng.normal(size=shape) * rng.uniform(1e-3, 10.0)).astype(dtype)
+    data[:, 0, :1, :] = 0.0                       # flat zero traces (NaN -> 0)
+    data[:, -1, -1:, :3] = dtype(0.25)            # constant non-zero traces
+    data[:, :, :, -1] = -0.0                      # signed zeros
+    return data
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("angles, shape", [
+    ([7, 15, 24], (3, 9, 5, 17)),
+    ([0, 7, 15, 24, 45], (5, 6, 4, 31)),
+    ([2, 5, 9, 14, 19, 25, 30, 36, 41, 45], (10, 7, 3, 12)),
+    ([10, 30], (2, 5, 1, 8)),
+])
+@pytest.mark.parametrize("chunk_inlines", [None, 1, 2, 4, 1000])
+def test_intercept_gradient_chunked_is_bit_identical_to_old(dtype, angles, shape, chunk_inlines):
+    data = _random_angle_data(sum(shape), shape, dtype)
+    before = data.copy()
+    old_i, old_g = _old_compute_intercept_gradient(angles, data)
+    new_i, new_g = compute_intercept_gradient(angles, data, chunk_inlines=chunk_inlines)
+    assert new_i.dtype == old_i.dtype == np.float32 and new_i.shape == old_i.shape
+    # exact, bit for bit (incl. signed zeros)
+    assert new_i.tobytes() == old_i.tobytes()
+    assert new_g.tobytes() == old_g.tobytes()
+    np.testing.assert_array_equal(data, before)
+
+
+@pytest.mark.parametrize("shape", [(3, 4), (3, 4, 6), (3, 0, 2, 5), (3,)])
+def test_intercept_gradient_chunked_other_ranks_match_old(shape):
+    data = default_rng(3).normal(size=shape).astype(np.float32)
+    old_i, old_g = _old_compute_intercept_gradient([5, 15, 25], data)
+    new_i, new_g = compute_intercept_gradient([5, 15, 25], data, chunk_inlines=1)
+    assert new_i.shape == old_i.shape and new_i.dtype == old_i.dtype
+    assert new_i.tobytes() == old_i.tobytes() and new_g.tobytes() == old_g.tobytes()
+
+
+def test_intercept_gradient_peak_memory_is_about_one_chunk():
+    """The old code held several float64 temporaries of the full 4-D input;
+    the chunked one only holds temporaries for ``chunk_inlines`` inlines."""
+    import tracemalloc
+
+    shape = (3, 32, 32, 256)  # 786k samples, 3 MB float32 input
+    data = default_rng(0).normal(size=shape).astype(np.float32)
+    out_bytes = 2 * 4 * int(np.prod(shape[1:]))  # two float32 results
+
+    def peak(fn):
+        tracemalloc.start()
+        tracemalloc.reset_peak()
+        fn()
+        _, p = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        return p
+
+    old_peak = peak(lambda: _old_compute_intercept_gradient([7, 15, 24], data))
+    new_peak = peak(lambda: compute_intercept_gradient([7, 15, 24], data, chunk_inlines=2))
+    full_tmp = 8 * data.size  # one float64 temporary of the full input
+    # measured: old ~9.7 MB (> 1.5 full float64 temporaries), chunked ~2.8 MB
+    assert old_peak > full_tmp
+    # outputs + float64 temporaries of 2/32 of the volume
+    assert new_peak < out_bytes + full_tmp // 4, (new_peak, old_peak)
+
+
+def test_intercept_gradient_auto_chunk_splits_large_volumes(monkeypatch):
+    import datagenerator.ava as ava
+
+    seen = []
+    real = ava._shuey_fit
+    monkeypatch.setattr(ava, "_shuey_fit", lambda x, y: seen.append(y.shape) or real(x, y))
+    data = _random_angle_data(1, (3, 10, 4, 8), np.float32)
+    old_i, old_g = _old_compute_intercept_gradient([7, 15, 24], data)
+    # 3 angles * 4 * 8 = 96 samples per inline -> 2 inlines per chunk at 200
+    monkeypatch.setattr(ava, "AVA_FIT_CHUNK_SAMPLES", 200)
+    new_i, new_g = ava.compute_intercept_gradient([7, 15, 24], data)
+    assert seen == [(3, 2, 4, 8)] * 5
+    assert new_i.tobytes() == old_i.tobytes() and new_g.tobytes() == old_g.tobytes()
+    # default budget: this small volume is fitted in one call
+    seen.clear()
+    monkeypatch.setattr(ava, "AVA_FIT_CHUNK_SAMPLES", 2 ** 22)
+    ava.compute_intercept_gradient([7, 15, 24], data)
+    assert seen == [(3, 10, 4, 8)]
+
+
+def test_intercept_gradient_rejects_bad_chunk():
+    with pytest.raises(ValueError, match="chunk_inlines"):
+        compute_intercept_gradient([5, 15], np.zeros((2, 3, 4)), chunk_inlines=0)
+
+
 def test_measure_ava_volumes_combines_fit_and_labels():
     rng = default_rng(11)
     data = rng.normal(size=(3, 4, 3, 20)).astype(np.float32)
