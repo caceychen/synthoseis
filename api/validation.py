@@ -6,12 +6,14 @@ knows nothing about *sensible* ranges.  This module wraps it and adds:
 
 * **range checks** (``FIELD_RANGES``) ported from the geocrawler Panel app's
   parameter bounds (``app/state.py``), applied element-wise to list fields;
-* **cross-field checks** (``max_number_faults >= min_number_faults``,
+* **cross-field checks** (``max_number_faults > min_number_faults``,
   ``thickness_min < thickness_max``, ordered low/high pairs, ...), each
   attributed to the *field the user should edit*;
 * **warnings** for configurations that are legal but known to fail or be
-  surprising in the pipeline (e.g. ``min_number_faults == max_number_faults``
-  makes ``Parameters._fault_settings`` call ``rng.integers(n, n)``).
+  surprising in the pipeline (e.g. ``max_number_faults <= 5`` with the
+  stair-case fault mode).  ``min_number_faults == max_number_faults`` is an
+  *error*: ``Parameters._fault_settings`` calls ``rng.integers(n, n)``, which
+  always raises.
 
 The result is always a ``field -> message`` map, keyed by the JSON path of the
 offending value (``"max_number_faults"``, ``"sand_layer_fraction.max"``,
@@ -205,6 +207,14 @@ def validate_config(raw: Any) -> dict[str, Any]:
         errors["max_number_faults"] = (
             f"max_number_faults ({_fmt(mx)}) must be >= min_number_faults ({_fmt(mn)})"
         )
+    elif mn is not None and mx is not None and mn == mx and "max_number_faults" not in errors:
+        # Parameters._fault_settings draws rng.integers(min, max) (max exclusive), which
+        # raises 'low >= high' when they are equal: the run would always fail.
+        errors["max_number_faults"] = (
+            f"max_number_faults must be greater than min_number_faults (both {_fmt(mn)}): the fault "
+            f"count is drawn from integers(min, max) with max exclusive. For exactly {_fmt(mn)} "
+            f"fault(s) use max = {_fmt(mn + 1)}."
+        )
 
     tmin, tmax = num("thickness_min"), num("thickness_max")
     if tmin is not None and tmax is not None and tmin >= tmax and "thickness_max" not in errors:
@@ -257,12 +267,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
 
     # 7. Warnings: legal but known to bite.
     if mn is not None and mx is not None and "max_number_faults" not in errors:
-        if mn == mx:
-            warnings["max_number_faults"] = (
-                "min_number_faults == max_number_faults: the random fault mode draws "
-                "integers(min, max) and the run can fail with 'low >= high'. Use max > min."
-            )
-        elif mx <= 5:
+        if mx <= 5:
             warnings["max_number_faults"] = (
                 "max_number_faults <= 5: the stair-case fault mode draws integers(5, max) "
                 "and the run can fail. Use max >= 6, or expect the occasional failed run."

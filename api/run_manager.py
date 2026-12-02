@@ -10,13 +10,17 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import sqlite3
 import sys
+import threading
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator
+
+from api.run_folders import find_run_dir
 
 # DB_PATH is module-level so tests can monkeypatch it.
 DB_PATH: Path = Path(__file__).parent.parent / "runs.db"
@@ -31,6 +35,11 @@ _processes: dict[str, asyncio.subprocess.Process] = {}
 _live_logs: dict[str, "_LiveLog"] = {}
 # Run ids the user asked to cancel (so the exit is reported as "cancelled").
 _cancelled: set[str] = set()
+# Pending SIGKILL escalations of cancelled runs (run_id → timer).
+_kill_timers: dict[str, threading.Timer] = {}
+
+#: Seconds between SIGTERM and SIGKILL of a cancelled run's process group.
+CANCEL_GRACE_S = 10.0
 
 # How much of a failed run's output is stored on the run record.
 ERROR_TAIL_LINES = 40
@@ -220,6 +229,9 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
             cwd=str(repo_root),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            # Own process group, so cancel/shutdown can signal the whole tree (numba /
+            # multiprocessing workers included) with killpg, as api/jobs.py does.
+            start_new_session=True,
             env={
                 **os.environ,
                 # log.py falls back to /scratch when GC_LOG_DIR is unset, which is
@@ -237,23 +249,13 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
             _set_log_path(run_id, str(log_path))
         except sqlite3.Error:
             pass
-        try:
-            with open(log_path, "w", errors="replace") as logf:
-                assert process.stdout is not None
-                while True:
-                    raw = await process.stdout.readline()
-                    if raw == b"":
-                        break
-                    line = raw.decode(errors="replace").rstrip()
-                    logf.write(line + "\n")
-                    logf.flush()
-                    await live.append(line)
-        except OSError as exc:  # log file not writable: keep draining, keep going
-            await live.append(f"(could not write {log_path}: {exc})")
-            while await process.stdout.readline() != b"":
-                pass
+        assert process.stdout is not None
+        await _capture_output(process.stdout, log_path, live)
         return_code = await process.wait()
         _processes.pop(run_id, None)
+        timer = _kill_timers.pop(run_id, None)
+        if timer is not None:
+            timer.cancel()
 
     was_cancelled = run_id in _cancelled
     _cancelled.discard(run_id)
@@ -271,14 +273,13 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
     # Resolve the actual seismic__ subfolder created by Parameters.py.
     # Parameters.py names it  seismic__{MMDD}_{HHMM}_{run_id}  but we don't
     # know the datestamp ahead of time, so we scan now that the run is done.
+    # Matched exactly (not a ``seismic__*_<id>`` glob): ``*`` also matches underscores, so
+    # run ``test`` would otherwise claim ``seismic__0510_1200_my_test``.
     resolved_folder = _output_folder  # fallback to project root
     if _project_folder and run_id:
-        import glob as _glob
-        pattern = str(Path(_project_folder) / f"seismic__*_{run_id}")
-        matches = _glob.glob(pattern)
-        if matches:
-            # Pick the most recently modified match in case of duplicates
-            resolved_folder = max(matches, key=lambda p: Path(p).stat().st_mtime)
+        found = find_run_dir(_project_folder, run_id)
+        if found is not None:
+            resolved_folder = str(found)
 
     _update_status(
         run_id, final_status, output_folder=resolved_folder,
@@ -288,6 +289,66 @@ async def launch_run(run_id: str, config_json_path: str, repo_root: Path) -> Non
     await live.finish()
     # Keep the buffer briefly for late SSE subscribers, then rely on the log file.
     asyncio.get_running_loop().call_later(60, lambda: _live_logs.pop(run_id, None) if _live_logs.get(run_id) is live else None)
+
+
+_LINE_BREAK = re.compile(rb"\r\n|\r|\n")
+#: Output is read in chunks of this size (never ``readline``: its 64 KiB limit raises on
+#: a long tqdm ``\r`` progress stream that has no ``\n``).
+READ_CHUNK = 64 * 1024
+#: A "line" longer than this (no line break at all) is emitted in pieces.
+MAX_LINE_BYTES = 1024 * 1024
+
+
+async def _iter_lines(stream: asyncio.StreamReader) -> AsyncGenerator[bytes, None]:
+    """Yield non-empty output lines, split on ``\n``, ``\r\n`` *and* ``\r`` (progress bars)."""
+    buf = b""
+    while chunk := await stream.read(READ_CHUNK):
+        buf += chunk
+        # A trailing \r may be the first half of \r\n: keep it for the next chunk.
+        hold = b"\r" if buf.endswith(b"\r") else b""
+        *lines, buf = _LINE_BREAK.split(buf[: len(buf) - len(hold)])
+        buf += hold
+        for line in lines:
+            if line:
+                yield line
+        while len(buf) > MAX_LINE_BYTES:
+            yield buf[:MAX_LINE_BYTES]
+            buf = buf[MAX_LINE_BYTES:]
+    for line in _LINE_BREAK.split(buf):
+        if line:
+            yield line
+
+
+async def _capture_output(stream: asyncio.StreamReader, log_path: Path, live: _LiveLog) -> None:
+    """Drain the child's output to the log file and the live buffer until EOF.
+
+    The pipe is always read to the end, whatever goes wrong here (an undrained pipe
+    blocks the child once the OS buffer fills, leaving the run RUNNING forever).
+    """
+    logf = None
+    try:
+        logf = open(log_path, "w", errors="replace")
+    except OSError as exc:  # log file not writable: keep draining, keep going
+        await live.append(f"(could not write {log_path}: {exc})")
+    try:
+        async for raw in _iter_lines(stream):
+            line = raw.decode(errors="replace").rstrip()
+            if logf is not None:
+                try:
+                    logf.write(line + "\n")
+                    logf.flush()
+                except OSError as exc:
+                    await live.append(f"(could not write {log_path}: {exc})")
+                    logf.close()
+                    logf = None
+            await live.append(line)
+    except Exception as exc:  # never strand the run: report it and discard the rest
+        await live.append(f"(output capture failed: {type(exc).__name__}: {exc}; remaining output discarded)")
+        while await stream.read(READ_CHUNK):
+            pass
+    finally:
+        if logf is not None:
+            logf.close()
 
 
 def _sse(line: str) -> str:
@@ -351,14 +412,57 @@ async def stream_logs(run_id: str) -> AsyncGenerator[str, None]:
     yield f"event: status\ndata: {final_status}\n\n"
 
 
-def cancel_run(run_id: str) -> None:
-    """Send SIGTERM to a running process and mark it FAILED ("Cancelled by user") in the DB."""
+def is_live(run_id: str) -> bool:
+    """True if this API process started the run and its process has not been reaped yet."""
     process = _processes.get(run_id)
-    if process is not None:
-        _cancelled.add(run_id)
-        try:
-            os.kill(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        _processes.pop(run_id, None)
+    return process is not None and process.returncode is None
+
+
+def _signal_group(process, sig: int) -> None:
+    """Signal the run's process group, unless the process was already reaped.
+
+    After the leader is reaped its pid (= the group id) may be reused, so a stale
+    process is never signalled.
+    """
+    if process.returncode is not None:
+        return
+    try:
+        os.killpg(process.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def cancel_run(run_id: str) -> bool:
+    """Terminate a live run and mark it FAILED ("Cancelled by user").
+
+    ``SIGTERM`` goes to the run's whole process group; whatever is still alive after
+    ``CANCEL_GRACE_S`` gets ``SIGKILL``.  Returns ``False`` and changes nothing when the
+    run has no live process (it already finished, failed, or was started by another API
+    process): a COMPLETE or FAILED record must never be rewritten by a late cancel.
+    """
+    if not is_live(run_id):
+        return False
+    process = _processes[run_id]
+    _cancelled.add(run_id)
+    _signal_group(process, signal.SIGTERM)
+    if run_id not in _kill_timers:
+        timer = threading.Timer(CANCEL_GRACE_S, _signal_group, (process, signal.SIGKILL))
+        timer.daemon = True
+        _kill_timers[run_id] = timer
+        timer.start()
     _update_status(run_id, "FAILED", error_tail="Cancelled by user")
+    return True
+
+
+def shutdown() -> None:
+    """Kill every live run's process group (FastAPI lifespan shutdown).
+
+    Runs live in their own sessions, so they no longer die with the server's
+    terminal; without this they would keep running after the API exits and be
+    marked FAILED as orphans on the next start.
+    """
+    for process in list(_processes.values()):
+        _signal_group(process, signal.SIGKILL)
+    for timer in _kill_timers.values():
+        timer.cancel()
+    _kill_timers.clear()

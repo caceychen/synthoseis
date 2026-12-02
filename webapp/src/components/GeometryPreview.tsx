@@ -131,27 +131,69 @@ export default function GeometryPreview(): React.ReactElement {
 
   const active = !!job && !TERMINAL_JOB_STATUSES.includes(job.status) && !lost;
 
+  /**
+   * Apply a server record of the *current* job.  Records for another job (one
+   * started earlier) are ignored, and a job the page already shows as finished
+   * or cancelled is never brought back by a late "running" response.
+   */
+  const applyJob = React.useCallback((next: GeometryJob) => {
+    setJob((prev) =>
+      !prev || prev.job_id !== next.job_id || TERMINAL_JOB_STATUSES.includes(prev.status) ? prev : next
+    );
+  }, []);
+
+  // Poll the active job.  The next request is scheduled only after the previous
+  // one has returned, so a slow server never gets overlapping polls.
   React.useEffect(() => {
     if (!job || !active) return;
     const id = job.job_id;
-    const t = setInterval(async () => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
       try {
         const next = await getGeometryPreview(id);
-        setJob(next);
+        if (stopped) return;
+        applyJob(next);
         setPollError(null);
       } catch (err) {
+        if (stopped) return;
         if (err instanceof ApiError && err.status === 404) {
           setLost(true);
           setPollError(
             "The job no longer exists on the server (results are kept for 1 h, and an API restart forgets all jobs). Start it again."
           );
-        } else {
-          setPollError(`Could not poll the job: ${err instanceof Error ? err.message : String(err)} (retrying)`);
+          return;
         }
+        setPollError(`Could not poll the job: ${err instanceof Error ? err.message : String(err)} (retrying)`);
       }
-    }, POLL_MS);
-    return () => clearInterval(t);
-  }, [job?.job_id, active]);
+      if (!stopped) timer = setTimeout(poll, POLL_MS);
+    };
+    timer = setTimeout(poll, POLL_MS);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [job?.job_id, active, applyJob]);
+
+  // Leaving the page cancels a job that is still queued/running (it would
+  // otherwise hold one of the server's few preview slots for nothing).
+  const jobRef = React.useRef<GeometryJob | null>(null);
+  jobRef.current = lost ? null : job;
+  React.useEffect(
+    () => () => {
+      const j = jobRef.current;
+      if (j && !TERMINAL_JOB_STATUSES.includes(j.status)) {
+        void (async () => {
+          try {
+            await cancelGeometryPreview(j.job_id);
+          } catch {
+            /* best effort: the page is gone, nobody to tell */
+          }
+        })();
+      }
+    },
+    []
+  );
 
   async function handleStart() {
     setStarting(true);
@@ -192,7 +234,7 @@ export default function GeometryPreview(): React.ReactElement {
   async function handleCancel() {
     if (!job) return;
     try {
-      setJob(await cancelGeometryPreview(job.job_id));
+      applyJob(await cancelGeometryPreview(job.job_id));
     } catch (err) {
       setPollError(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`);
     }

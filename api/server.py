@@ -21,9 +21,22 @@ import pathlib
 import uvicorn
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Synthoseis launcher API server")
+    parser = argparse.ArgumentParser(
+        description="Synthoseis launcher API server",
+        epilog=(
+            "SECURITY: the API has no authentication. The default --host 0.0.0.0 (kept for HPC "
+            "port-forwarding) exposes it to every host that can reach the port: anyone there can "
+            "launch/cancel runs and read run outputs. On shared machines use --host 127.0.0.1 and an "
+            "SSH tunnel. /api/zarr only serves files inside run output folders (plus "
+            "SYNTHOSEIS_DATA_ROOTS); see docs/dashboard-review-api.md."
+        ),
+    )
     parser.add_argument("--dev", action="store_true", help="Enable auto-reload (dev mode)")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind host")
+    parser.add_argument(
+        "--host",
+        default="0.0.0.0",
+        help="Bind host (default 0.0.0.0 = all interfaces, unauthenticated; use 127.0.0.1 on shared hosts)",
+    )
     parser.add_argument("--port", type=int, default=8000, help="Bind port")
     args = parser.parse_args()
 

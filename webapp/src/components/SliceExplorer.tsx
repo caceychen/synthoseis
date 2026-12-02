@@ -57,6 +57,53 @@ function shortName(v: VolumeInfo): string {
   return v.name.replace(/_\d{4}_\d{4}$/, "").replace(/_\d{8}$/, "");
 }
 
+interface SliceSliderProps {
+  value: number;
+  max: number;
+  /** Sample interval: when set the label also shows the index in ms. */
+  sampleMs?: number;
+  /** Move the thumb freely and commit only on release (crossline: avoids a fetch per tick). */
+  commitOnRelease: boolean;
+  onCommit: (index: number) => void;
+}
+
+/**
+ * Index slider.  The thumb's draft position lives here, so dragging re-renders
+ * only this row, never the (expensive) slice viewer above it.
+ */
+export function SliceSlider({ value, max, sampleMs, commitOnRelease, onCommit }: SliceSliderProps): React.ReactElement {
+  const [draft, setDraft] = React.useState(value);
+  React.useEffect(() => setDraft(value), [value]);
+  const commit = (e: React.SyntheticEvent<HTMLInputElement>) => {
+    if (commitOnRelease) onCommit(Number(e.currentTarget.value));
+  };
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
+      <label className="bp5-label" style={{ minWidth: 60, margin: 0 }}>
+        Index: {draft}
+        {sampleMs ? ` (${draft * sampleMs} ms)` : ""}
+      </label>
+      <input
+        type="range"
+        aria-label="Slice index"
+        min={0}
+        max={max}
+        value={draft}
+        onChange={(e) => {
+          const v = Number(e.target.value);
+          setDraft(v);
+          if (!commitOnRelease) onCommit(v);
+        }}
+        onMouseUp={commit}
+        onTouchEnd={commit}
+        onKeyUp={commit}
+        style={{ flex: 1 }}
+      />
+      <span style={{ minWidth: 40, textAlign: "right", fontSize: 12, color: "#8a9ba8" }}>/ {max}</span>
+    </div>
+  );
+}
+
 interface SliceExplorerProps {
   folderPath: string;
   volumes: VolumeInfo[];
@@ -83,11 +130,6 @@ export default function SliceExplorer({
   const [selectedVolume, setSelectedVolume] = React.useState<VolumeInfo | null>(null);
   const [sliceType, setSliceType] = React.useState<SliceType>("inline");
   const [sliceIndex, setSliceIndex] = React.useState(0);
-  // crosslineDraft tracks the thumb during drag without triggering zarr fetches.
-  const [crosslineDraft, setCrosslineDraft] = React.useState(0);
-  React.useEffect(() => {
-    setCrosslineDraft(sliceIndex);
-  }, [sliceIndex]);
   const [colormap, setColormap] = React.useState<string>(() => {
     try {
       return localStorage.getItem("synthoseis_colormap") ?? "seismics";
@@ -199,11 +241,6 @@ export default function SliceExplorer({
     else mid.k = sliceIndex;
     setVoxel(mid);
   }
-
-  const sliderLabel =
-    sliceType === "timeslice" && sr && selectedVolume?.dims[2] === "time"
-      ? ` (${sliceIndex * sr} ms)`
-      : "";
 
   return (
     <div>
@@ -325,36 +362,13 @@ export default function SliceExplorer({
 
       {/* Slice index slider */}
       {selectedVolume && (
-        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
-          <label className="bp5-label" style={{ minWidth: 60, margin: 0 }}>
-            Index: {sliceIndex}
-            {sliderLabel}
-          </label>
-          <input
-            type="range"
-            aria-label="Slice index"
-            min={0}
-            max={sliderMax}
-            value={sliceType === "crossline" ? crosslineDraft : sliceIndex}
-            // Crossline: move the thumb on every change but only commit (fetch) on release.
-            onChange={(e) =>
-              sliceType === "crossline"
-                ? setCrosslineDraft(Number(e.target.value))
-                : setSliceIndex(Number(e.target.value))
-            }
-            onMouseUp={(e) =>
-              sliceType === "crossline" && setSliceIndex(Number((e.target as HTMLInputElement).value))
-            }
-            onTouchEnd={(e) =>
-              sliceType === "crossline" && setSliceIndex(Number((e.target as HTMLInputElement).value))
-            }
-            onKeyUp={(e) =>
-              sliceType === "crossline" && setSliceIndex(Number((e.target as HTMLInputElement).value))
-            }
-            style={{ flex: 1 }}
-          />
-          <span style={{ minWidth: 40, textAlign: "right", fontSize: 12, color: "#8a9ba8" }}>/ {sliderMax}</span>
-        </div>
+        <SliceSlider
+          value={sliceIndex}
+          max={sliderMax}
+          sampleMs={sliceType === "timeslice" && selectedVolume.dims[2] === "time" ? sr : undefined}
+          commitOnRelease={sliceType === "crossline"}
+          onCommit={setSliceIndex}
+        />
       )}
 
       <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>

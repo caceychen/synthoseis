@@ -26,6 +26,9 @@ Dashboard review routes (contract: docs/dashboard-review-api.md):
   GET  /api/runs/{run_id}/export/parameters - Parameters JSON download
   GET  /api/runs/{run_id}/inspect    - Values at voxel (i, j, k)
 
+Files:
+  GET  /api/zarr/{abs path}          - zarr/QC files, only inside run output folders (403 otherwise)
+
 Static files (production):
   If webapp/dist/index.html exists, the built frontend is served at /.
 """
@@ -35,6 +38,7 @@ import asyncio
 import json
 import pathlib
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -49,6 +53,7 @@ from fastapi.staticfiles import StaticFiles
 
 from api import jobs
 from api import run_manager
+from api import zarr_access
 from api.config import SimulationConfig
 from api.previews.physics import supported_rpm_projects
 from api.routes_config import router as config_router
@@ -66,6 +71,9 @@ from api.validation import validate_config
 
 REPO_ROOT = pathlib.Path(__file__).parent.parent
 
+#: Strong references to running launch_run tasks (see api_create_run).
+_launch_tasks: set[asyncio.Task] = set()
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -73,8 +81,10 @@ async def lifespan(app: FastAPI):
     init_db()
     mark_orphans_failed()
     yield
-    # Shutdown: kill any still-running preview jobs so no worker outlives the API.
+    # Shutdown: kill any still-running preview jobs and runs so no worker outlives the API
+    # (both run in their own process groups).
     jobs.shutdown_manager()
+    run_manager.shutdown()
 
 
 app = FastAPI(title="Synthoseis Launcher API", lifespan=lifespan)
@@ -224,14 +234,21 @@ def api_get_run(run_id: str) -> dict:
     return run
 
 
-@app.post("/api/runs")
-async def api_create_run(config: SimulationConfig) -> dict:
+def _run_id_conflict(run_id: str, reason: str) -> JSONResponse:
+    """409 with a ``fields`` map (like 422s) so the launch form shows it under Run ID."""
+    msg = f"run_id '{run_id}' is already in use: {reason}. Choose another id or leave it empty."
+    return JSONResponse(status_code=409, content={"detail": msg, "fields": {"run_id": msg}})
+
+
+@app.post("/api/runs", response_model=None)
+async def api_create_run(config: SimulationConfig) -> dict | JSONResponse:
     """Validate config, persist a RUNNING record, and launch the subprocess.
 
     Beyond the schema, the same range / cross-field checks as
     ``POST /api/config/validate`` apply: violations return ``422`` with a ``fields`` map.
     ``seed`` is optional; if omitted one is drawn and recorded (returned here and stored in
     the run's config) so the run is reproducible and the summary can show it.
+    A ``run_id`` that is already in use returns ``409`` (``fields.run_id``) and writes nothing.
     """
     checked = validate_config(config.model_dump())
     if checked["errors"]:
@@ -245,32 +262,65 @@ async def api_create_run(config: SimulationConfig) -> dict:
     run_id = config.run_id or str(uuid.uuid4())
     seed = config.seed if config.seed is not None else secrets.randbelow(2**32)
 
-    # Write config JSON into the project folder
+    # A run id names files and folders: never reuse one (no config overwrite, no
+    # sqlite IntegrityError 500).  Checked before anything is written.
+    if get_run(run_id) is not None:
+        return _run_id_conflict(run_id, "a run with this id already exists")
+
+    # Write config JSON into the project folder (exclusive create: never overwrite)
     project_folder = pathlib.Path(config.project_folder)
     project_folder.mkdir(parents=True, exist_ok=True)
     config_path = project_folder / f"config_{run_id}.json"
     config_dict = config.to_config_json()
     config_dict["run_id"] = run_id
     config_dict["seed"] = seed
-    config_path.write_text(json.dumps(config_dict, indent=2))
+    try:
+        with open(config_path, "x") as fh:
+            fh.write(json.dumps(config_dict, indent=2))
+    except FileExistsError:
+        return _run_id_conflict(
+            run_id, f"{config_path} already exists (a run with this id was launched before)"
+        )
 
     # Insert RUNNING record
-    insert_run(run_id, json.dumps(config_dict))
+    try:
+        insert_run(run_id, json.dumps(config_dict))
+    except sqlite3.IntegrityError:  # lost a race with a concurrent request
+        config_path.unlink(missing_ok=True)
+        return _run_id_conflict(run_id, "a run with this id already exists")
 
     # Fire-and-forget — create_task schedules on the running event loop.
     # do not await so the HTTP response returns immediately.
     # (Looked up on the module so tests can patch run_manager.launch_run.)
-    asyncio.create_task(run_manager.launch_run(run_id, str(config_path), REPO_ROOT))
+    # The loop keeps only weak references to tasks: hold one until it finishes, or the
+    # task can be garbage-collected mid-run (asyncio docs, create_task).
+    task = asyncio.create_task(run_manager.launch_run(run_id, str(config_path), REPO_ROOT))
+    _launch_tasks.add(task)
+    task.add_done_callback(_launch_tasks.discard)
 
     return {"run_id": run_id, "status": "RUNNING", "seed": seed, "warnings": checked["warnings"]}
 
 
-@app.delete("/api/runs/{run_id}")
-def api_cancel_run(run_id: str) -> dict:
+@app.delete("/api/runs/{run_id}", response_model=None)
+def api_cancel_run(run_id: str) -> dict | JSONResponse:
+    """Cancel a live run (-> FAILED, "Cancelled by user").
+
+    ``409`` with the current ``status`` if the run has no live process (already
+    COMPLETE/FAILED, or orphaned by an API restart); the record is left unchanged.
+    """
     run = get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
-    run_manager.cancel_run(run_id)
+    if not run_manager.cancel_run(run_id):
+        status = (get_run(run_id) or run)["status"]
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": f"Run '{run_id}' is not running (status {status}); nothing to cancel.",
+                "run_id": run_id,
+                "status": status,
+            },
+        )
     return {"run_id": run_id, "status": "FAILED"}
 
 
@@ -327,9 +377,12 @@ def api_manifest(project_folder: str | None = None) -> list:
         if _run_folder_re.match(pathlib.Path(folder).name):
             folder = str(pathlib.Path(folder).parent)
         try:
-            return generate_manifest(folder, overwrite=True)
+            entries = generate_manifest(folder, overwrite=True)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        # Let /api/zarr serve the run folders the Viewer is about to open.
+        zarr_access.register_run_dirs(pathlib.Path(folder) / str(e.get("folder", "")) for e in entries)
+        return entries
 
     # --- DB fallback ---------------------------------------------------------
     runs = list_runs()
@@ -346,9 +399,12 @@ def api_manifest(project_folder: str | None = None) -> list:
             continue
         seen_folders.add(folder)
         try:
-            entries.extend(generate_manifest(folder, overwrite=False))
+            found = generate_manifest(folder, overwrite=False)
         except Exception as exc:
             print(f"WARNING: could not generate manifest for {folder}: {exc}")
+            continue
+        zarr_access.register_run_dirs(pathlib.Path(folder) / str(e.get("folder", "")) for e in found)
+        entries.extend(found)
     return entries
 
 
@@ -377,25 +433,36 @@ def api_run_manifest(run_id: str) -> list:
 
 
 # ---------------------------------------------------------------------------
-# Zarr file server — serves arbitrary filesystem paths for the browser zarr client
+# Zarr file server — serves files inside run output folders for the browser zarr client
 # ---------------------------------------------------------------------------
 
 @app.get("/api/zarr/{file_path:path}")
 def serve_zarr_file(file_path: str) -> FileResponse:
-    """Serve zarr chunk files and metadata from the filesystem.
+    """Serve zarr chunk files, metadata and QC plots from run output folders.
 
     The browser-side zarrita client (FetchStore) fetches zarr.json metadata and
     chunk files via HTTP. This endpoint maps URL path segments back to absolute
     filesystem paths so those files can be reached.
 
     Example:
-      GET /api/zarr/Users/alice/synthoseis_output/run/store.zarr/zarr.json
-      → serves /Users/alice/synthoseis_output/run/store.zarr/zarr.json
+      GET /api/zarr/Users/alice/synthoseis_output/seismic__0517_2351_a/x.zarr/zarr.json
+      → serves /Users/alice/synthoseis_output/seismic__0517_2351_a/x.zarr/zarr.json
+
+    Only files whose real path is inside a run output folder known to the run DB, a
+    run folder found by ``/api/manifest`` or a ``SYNTHOSEIS_DATA_ROOTS`` folder are
+    served (``api/zarr_access.py``): anything else is ``403``, a missing file inside
+    an allowed folder ``404``.
     """
     import mimetypes as _mimetypes
-    full_path = pathlib.Path("/" + file_path)
-    if not full_path.exists() or not full_path.is_file():
-        raise HTTPException(status_code=404, detail=f"Not found: {full_path}")
+    try:
+        full_path = zarr_access.resolve_served_file(file_path, list_runs)
+    except zarr_access.Forbidden as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Forbidden: {exc}. Set {zarr_access.DATA_ROOTS_ENV} to serve other folders.",
+        ) from None
+    except (FileNotFoundError, OSError, ValueError):
+        raise HTTPException(status_code=404, detail="Not found") from None
     media_type = _mimetypes.guess_type(str(full_path))[0] or "application/octet-stream"
     return FileResponse(str(full_path), media_type=media_type)
 

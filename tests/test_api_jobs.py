@@ -180,3 +180,42 @@ def test_to_dict_shape(mgr):
     assert {"job_id", "kind", "status", "message", "timeout_s", "elapsed_s", "exit_code", "log_tail", "meta", "result"} <= set(d)
     assert d["meta"] == {"seed": 5}
     assert "result" not in done.to_dict()
+
+
+def test_unexpected_runner_error_fails_the_job_and_frees_the_slot(monkeypatch):
+    """Regression: a non-OSError in _execute left the job RUNNING, leaking its queue slot."""
+    m = jobs.JobManager(max_concurrent=1, max_pending=0)
+    try:
+        def broken(*a, **kw):
+            raise TypeError("bad argv")
+
+        monkeypatch.setattr(jobs.subprocess, "Popen", broken)
+        first = m.wait(m.submit("t", OK, timeout_s=20).job_id, 10)
+        assert first.status == jobs.FAILED
+        assert first.message == "Job runner error: TypeError: bad argv"
+        assert not first.job_dir.exists()
+        monkeypatch.undo()
+        # the only slot is free again (submit would raise QueueFull if it had leaked)
+        second = m.wait(m.submit("t", OK, timeout_s=20).job_id, 20)
+        assert second.status == jobs.COMPLETE
+    finally:
+        m.shutdown()
+
+
+def test_error_after_start_kills_the_worker(monkeypatch, mgr):
+    monkeypatch.setattr(jobs, "_POLL_S", "not-a-number")  # proc.wait(timeout=...) raises TypeError
+    job = mgr.submit("t", SLEEP, timeout_s=20)
+    done = mgr.wait(job.job_id, 20)
+    assert done.status == jobs.FAILED and "TypeError" in done.message
+    assert done._proc.poll() is not None
+
+
+def test_kill_group_skips_a_reaped_process(monkeypatch):
+    import subprocess
+
+    proc = subprocess.Popen([PY, "-c", "pass"], start_new_session=True)
+    proc.wait()
+    calls = []
+    monkeypatch.setattr(jobs.os, "killpg", lambda *a: calls.append(a))
+    jobs._kill_group(proc)
+    assert calls == []

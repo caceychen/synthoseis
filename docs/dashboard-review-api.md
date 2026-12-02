@@ -45,8 +45,9 @@ background jobs end in an explicit `failed` / `timeout` / `cancelled` status wit
 | 7 | `GET /api/runs/{run_id}/inspect?i=&j=&k=` | query | `{index, axes, values{prop:{value,unit,description,array}}, unavailable[{property,reason}]}` |
 | 8 | `GET /api/runs/{run_id}` (existing, extended) | – | run row + `exit_code`, `error_tail`, `log_path` |
 
-Status codes: `200`, `202` (job accepted), `404` (unknown run/job, or run has no output),
-`422` (validation), `429` (preview queue full).
+Status codes: `200`, `202` (job accepted), `403` (`/api/zarr` path outside the run folders),
+`404` (unknown run/job, or run has no output), `409` (`run_id` already used; cancel of a run that is not live),
+`422` (validation), `429` (preview queue full). See [Security](#security-and-network-exposure).
 
 ---
 
@@ -164,13 +165,15 @@ fire several `POST`s with `seed`, `seed+1`, … (the queue runs two at a time).
   1–20, cube `[50–2000, 50–2000, 200–5000]`, angles 0–89° (1–5 of them), faults 0–20/0–30,
   `thickness_min` 1–20 / `thickness_max` 2–50, sand fraction 0.01–1, SNR 0–20 dB, low-cut 1–20 Hz,
   high-cut 20–100 Hz, column height 10–1000, closure voxels 100–10000, …
-* **Cross-field rules**, attributed to the field to edit: `max_number_faults ≥ min_number_faults`,
+* **Cross-field rules**, attributed to the field to edit: `max_number_faults > min_number_faults`
+  (equal values are an error: the count is drawn with `rng.integers(min, max)`, max exclusive, which
+  raises `low >= high`; use `max = min + 1` for exactly `min` faults),
   `thickness_min < thickness_max`, `sand_layer_fraction.min < .max`, `seabed_min_depth[0] < [1]`,
   ordered low/high pairs, SNR `min ≤ mode ≤ max`.
 * `project` must be an RPM known to `select_rpm` (the run would `sys.exit` otherwise).
-* **Warnings** (legal but known to bite, from `Parameters._fault_settings`): `min == max` faults
-  and `max ≤ 5` can make a run fail (`rng.integers(n, n)` / `integers(5, max)`); a missing
-  `work_folder` makes the pipeline silently use `/tmp`.
+* **Warnings** (legal but known to bite, from `Parameters._fault_settings`): `max ≤ 5` faults can
+  make a run fail (the stair-case mode draws `integers(5, max)`); a missing `work_folder` makes the
+  pipeline silently use `/tmp`.
 
 `POST /api/runs` runs the same checks and returns 422 + `fields` for errors; `warnings` come back in
 its 200 response. It also accepts an optional `seed`; if omitted the API draws one, stores it in the
@@ -251,7 +254,48 @@ else absent, or whose array is shorter than `k` (seismic has one sample fewer th
   in-memory buffer. Previously an unread stdout pipe filled after ~64 KB and froze the simulation unless the
   UI was streaming logs. `GET /api/runs/{id}/logs` (SSE) now replays everything so far, then follows live,
   and for finished runs replays the log file; the stream always ends with `event: status`.
+* Output is read in 64 KiB chunks and split on `\n`, `\r\n` **and `\r`** (tqdm progress updates become
+  separate lines; empty lines are dropped; an unbroken line is cut every 1 MiB). The old `readline()`
+  raised past 64 KiB without a newline and left the run stuck in RUNNING.
 * The subprocess uses `sys.executable` instead of a bare `python` (not on `PATH` on some hosts).
+* `DELETE /api/runs/{run_id}` cancels only a run whose process is **live** in this API process
+  (→ `FAILED`, `"Cancelled by user"`). Otherwise it returns **409**
+  `{"detail": "...not running (status COMPLETE)...", "run_id", "status"}` and leaves the record
+  unchanged, so a late cancel can no longer turn a COMPLETE run into FAILED.
+* Each run is started in its **own process group**; cancel sends `SIGTERM` to the group and `SIGKILL`
+  after 10 s (`run_manager.CANCEL_GRACE_S`) if anything is still alive, so numba/multiprocessing
+  children die too. A process that was already reaped is never signalled. API shutdown `SIGKILL`s
+  the groups of live runs (they would otherwise outlive the server and be marked FAILED as orphans).
+
+---
+
+## Security and network exposure
+
+**`GET /api/zarr/{abs path}` is restricted to run output folders.** It maps the URL to the host
+path (`/api/zarr/data/proj/seismic__1201_2150_a/x.zarr/zarr.json` → `/data/proj/seismic__…/x.zarr/zarr.json`)
+for zarrita and the QC-plot links (`arrays[].url`, `qc_plots[].url`, the Viewer tab). A file is
+served only if its **real path** (symlinks resolved) is inside one of:
+
+* the output folder of a run in the run DB (`runs.output_folder`, matched exactly to the run id);
+* a `seismic__<stamp>_<id>` folder found by `GET /api/manifest` in this API process (how the Viewer
+  tab opens projects that were not launched from the dashboard; forgotten on restart, re-registered
+  when the Viewer reloads the manifest);
+* a folder listed in **`SYNTHOSEIS_DATA_ROOTS`** (`:`-separated, e.g.
+  `SYNTHOSEIS_DATA_ROOTS=/data/shared_runs:/scratch/me/proj`).
+
+Anything else — `/api/zarr/etc/passwd`, `..` segments (also `%2e%2e`), symlinks that leave the
+folder, the project folder around a run (`config_*.json`, `run_*.log`) — returns **403**, whether or
+not the file exists; a missing file inside an allowed folder returns 404.
+
+**Run ids** must match `^[A-Za-z0-9._-]{1,64}$` (they name files, folders and a download header).
+`POST /api/runs` with an id that is already used (run DB or an existing `config_<id>.json`) returns
+**409** with `fields.run_id` and writes nothing.
+
+**Bind host.** `python -m api.server` binds **`0.0.0.0`** by default (kept for HPC port-forwarding).
+The API has **no authentication**: anyone who can reach the port can launch simulations (CPU, disk
+writes under any `project_folder` the server user can write), cancel runs, read every run's
+outputs and list `seismic__*` folders via `/api/manifest?project_folder=`. On a shared host prefer
+`--host 127.0.0.1` with an SSH tunnel (`ssh -L 8000:localhost:8000 host`).
 
 ---
 
@@ -277,5 +321,4 @@ else absent, or whose array is shorter than `k` (seismic has one sample fewer th
   onlap index bug that is seed-dependent and more likely for small `n_samples` (fixed in PR #1,
   `39afd999`, which this branch does not contain). Such a job ends `failed` with the `IndexError` in
   `message`; the default `n_samples=500` has worked for every seed tried. Retry with another `seed`.
-* `/api/zarr/{path}` (existing) serves any absolute path on the host; the new `url` fields use it.
 * Job and live-log state is per-process and in-memory.

@@ -68,8 +68,8 @@ async function toApiError(label: string, res: Response): Promise<ApiError> {
   return new ApiError(`${label}: ${res.status}${text ? ` — ${text}` : ""}`, res.status, body, fields);
 }
 
-async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(`${BASE}${path}`);
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, signal ? { signal } : undefined);
   if (!res.ok) throw await toApiError(`GET ${path.split("?")[0]}`, res);
   return res.json();
 }
@@ -144,12 +144,15 @@ export async function submitRun(
   return sendJson("POST", "/api/runs", config);
 }
 
-/** Cancel (DELETE) a running simulation. */
+/**
+ * Cancel (DELETE) a running simulation.  A run that is no longer live is a 409
+ * whose message carries its current status (the run is left unchanged).
+ */
 export async function deleteRun(runId: string): Promise<void> {
   const res = await fetch(`${BASE}/api/runs/${encodeURIComponent(runId)}`, {
     method: "DELETE",
   });
-  if (!res.ok) throw new Error(`DELETE /api/runs/${runId}: ${res.status}`);
+  if (!res.ok) throw await toApiError(`DELETE /api/runs/${runId}`, res);
 }
 
 // ---------------------------------------------------------------------------
@@ -203,8 +206,8 @@ export async function fetchConfigRanges(): Promise<ConfigRanges> {
 // ---------------------------------------------------------------------------
 
 /** One-page run review: status/error, seed, config, parameters, arrays, QC plots. */
-export async function fetchRunSummary(runId: string): Promise<RunSummary> {
-  return getJson(`/api/runs/${encodeURIComponent(runId)}/summary`);
+export async function fetchRunSummary(runId: string, signal?: AbortSignal): Promise<RunSummary> {
+  return getJson(`/api/runs/${encodeURIComponent(runId)}/summary`, signal);
 }
 
 export interface CompareOptions {

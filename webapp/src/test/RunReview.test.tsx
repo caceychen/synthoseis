@@ -3,7 +3,7 @@
  * explicit error banner for failed runs, unavailable items, not-found state.
  */
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi, describe, it, expect, beforeEach } from "vitest";
 import type { RunSummary } from "../types/review";
@@ -24,7 +24,7 @@ vi.mock("../api/client", async (importOriginal) => {
   };
 });
 
-import RunReview from "../components/RunReview";
+import RunReview, { POLL_MS } from "../components/RunReview";
 import { ApiError } from "../api/client";
 
 const arr = (key: string, group: string, shape = [50, 50, 510]) => ({
@@ -175,5 +175,48 @@ describe("RunReview", () => {
     expect(screen.getByText("closures/hc_labels.zarr")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /full launch config/i }));
     expect(screen.getByLabelText("Full launch config")).toHaveTextContent('"digi": 4');
+  });
+
+  it("drops a late response for the previous run and aborts its request", async () => {
+    let resolveA: (v: RunSummary) => void = () => {};
+    const signals: Record<string, AbortSignal> = {};
+    mockSummary.mockImplementation((id: string, signal: AbortSignal) => {
+      signals[id] = signal;
+      return id === "run_a"
+        ? new Promise<RunSummary>((r) => (resolveA = r))
+        : Promise.resolve({ ...COMPLETE, run_id: "run_b", seed: 7 });
+    });
+    const { rerender } = render(<RunReview runId="run_a" />);
+    rerender(<RunReview runId="run_b" />);
+    expect(await screen.findByLabelText("Seed")).toHaveTextContent("7");
+    expect(signals.run_a.aborted).toBe(true);
+    await act(async () => resolveA({ ...COMPLETE, run_id: "run_a", seed: 1111 }));
+    expect(screen.getByLabelText("Seed")).toHaveTextContent("7"); // run A's response is ignored
+  });
+
+  it("polls a running run without overlapping requests", async () => {
+    vi.useFakeTimers();
+    try {
+      const running = { ...COMPLETE, status: "RUNNING" as const };
+      let release: () => void = () => {};
+      mockSummary.mockResolvedValueOnce(running); // initial load
+      mockSummary.mockImplementation(
+        () => new Promise<RunSummary>((r) => (release = () => r(running))) // slow polls
+      );
+      render(<RunReview runId="review_a" />);
+      await act(async () => {});
+      expect(mockSummary).toHaveBeenCalledTimes(1);
+
+      await act(async () => vi.advanceTimersByTime(POLL_MS));
+      expect(mockSummary).toHaveBeenCalledTimes(2); // first poll, still in flight
+      await act(async () => vi.advanceTimersByTime(POLL_MS * 5));
+      expect(mockSummary).toHaveBeenCalledTimes(2); // no new poll while it is pending
+
+      await act(async () => release());
+      await act(async () => vi.advanceTimersByTime(POLL_MS));
+      expect(mockSummary).toHaveBeenCalledTimes(3); // next poll only after the previous finished
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

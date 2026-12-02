@@ -1,11 +1,18 @@
 """SimulationConfig Pydantic v2 model for the Synthoseis simulation launcher."""
 from __future__ import annotations
 
-import json
-import pathlib
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+#: Allowed run ids.  The id ends up in file names (``config_<id>.json``, ``run_<id>.log``),
+#: the output folder name (``seismic__<stamp>_<id>``), a Content-Disposition header and
+#: URLs, so only a conservative character set is accepted (no ``/``, spaces, quotes, globs).
+RUN_ID_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"
+RUN_ID_RE = re.compile(RUN_ID_PATTERN)
+RUN_ID_RULE = "1-64 characters: letters, digits, '.', '_' or '-'"
 
 
 class SandFraction(BaseModel):
@@ -93,6 +100,13 @@ class SimulationConfig(BaseModel):
                 "(the stair_case and horst_and_graben fault modes need at least 2 faults)"
             )
         return self
+
+    @field_validator("run_id")
+    @classmethod
+    def safe_run_id(cls, v: str | None) -> str | None:
+        if v is not None and not RUN_ID_RE.fullmatch(v):
+            raise ValueError(f"run_id must be {RUN_ID_RULE} (got {v!r})")
+        return v
 
     @field_validator("cube_shape")
     @classmethod

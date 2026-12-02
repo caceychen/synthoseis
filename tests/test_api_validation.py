@@ -78,10 +78,23 @@ def test_non_object_body_is_reported_not_500(dash_client):
     assert resp.json()["errors"] == {"_": "Config must be a JSON object"}
 
 
+def test_equal_fault_counts_are_an_error(dash_client):
+    """rng.integers(n, n) always raises in Parameters._fault_settings, so min == max can never run."""
+    for n in (0, 3):
+        eq = _validate(dash_client, min_number_faults=n, max_number_faults=n)
+        assert eq["valid"] is False
+        assert "greater than min_number_faults" in eq["errors"]["max_number_faults"]
+        assert f"use max = {n + 1}" in eq["errors"]["max_number_faults"]
+        assert "max_number_faults" not in eq["warnings"]
+
+
+def test_launch_rejects_equal_fault_counts(dash_client, dash_valid_config):
+    resp = dash_client.post("/api/runs", json={**dash_valid_config, "min_number_faults": 6, "max_number_faults": 6})
+    assert resp.status_code == 422
+    assert "max_number_faults" in resp.json()["fields"]
+
+
 def test_warnings_for_known_fault_count_failure_modes(dash_client):
-    eq = _validate(dash_client, min_number_faults=3, max_number_faults=3)
-    assert eq["valid"] is True
-    assert "low >= high" in eq["warnings"]["max_number_faults"]
     low = _validate(dash_client, min_number_faults=1, max_number_faults=4)
     assert low["valid"] is True
     assert "stair-case" in low["warnings"]["max_number_faults"]
@@ -122,7 +135,7 @@ def test_launch_accepts_valid_config_records_seed_and_returns_warnings(dash_clie
 
     mock = AsyncMock()
     monkeypatch.setattr(rm, "launch_run", mock)
-    cfg = {**dash_valid_config, "min_number_faults": 3, "max_number_faults": 3, "seed": 1234}
+    cfg = {**dash_valid_config, "min_number_faults": 1, "max_number_faults": 4, "seed": 1234}
     resp = dash_client.post("/api/runs", json=cfg)
     assert resp.status_code == 200
     data = resp.json()
