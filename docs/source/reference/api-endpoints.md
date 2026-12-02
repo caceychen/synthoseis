@@ -5,6 +5,9 @@ Base URL: `http://localhost:8000` (default).
 All request/response bodies are JSON. Errors follow the FastAPI default:
 `{"detail": "<message>"}`.
 
+The detailed contract lives in [`docs/dashboard-review-api.md`](../../dashboard-review-api.md)
+(physics/geometry previews, config validation, run summary/compare/export/inspect, run status fields).
+
 ---
 
 ## Rock-physics models
