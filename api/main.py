@@ -50,6 +50,7 @@ from fastapi.staticfiles import StaticFiles
 from api import jobs
 from api import run_manager
 from api.config import SimulationConfig
+from api.previews.physics import supported_rpm_projects
 from api.routes_config import router as config_router
 from api.routes_preview import router as preview_router
 from api.routes_review import router as review_router
@@ -117,13 +118,13 @@ app.include_router(review_router)
 
 @app.get("/api/models", response_model=list[str])
 def get_models() -> list[str]:
-    """Return a list of available rock-physics model names."""
-    rpm_dir = REPO_ROOT / "rockphysics"
-    exclude = {"__init__", "RockPropertyModels"}
-    # Strip the conventional "rpm_" prefix so the returned names match the
-    # values expected by select_rpm (e.g. "rpm_example.py" -> "example").
-    stems = [p.stem for p in sorted(rpm_dir.glob("*.py")) if p.stem not in exclude]
-    return [s[len("rpm_"):] if s.startswith("rpm_") else s for s in stems]
+    """Return the rock-physics model (``project``) names a run can actually use.
+
+    Only names that ``rockphysics.select_rpm`` dispatches on are listed: it calls
+    ``sys.exit(1)`` for anything else, so listing every ``rockphysics/*.py`` file
+    (as before: ``abc``, ``tagilsk_trends``) offered choices that crashed mid-run.
+    """
+    return supported_rpm_projects()
 
 
 @app.get("/api/browse-directory", response_model=dict)
