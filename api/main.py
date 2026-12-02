@@ -26,6 +26,9 @@ Dashboard review routes (contract: docs/dashboard-review-api.md):
   GET  /api/runs/{run_id}/export/parameters - Parameters JSON download
   GET  /api/runs/{run_id}/inspect    - Values at voxel (i, j, k)
 
+Files:
+  GET  /api/zarr/{abs path}          - zarr/QC files, only inside run output folders (403 otherwise)
+
 Static files (production):
   If webapp/dist/index.html exists, the built frontend is served at /.
 """
@@ -50,6 +53,7 @@ from fastapi.staticfiles import StaticFiles
 
 from api import jobs
 from api import run_manager
+from api import zarr_access
 from api.config import SimulationConfig
 from api.previews.physics import supported_rpm_projects
 from api.routes_config import router as config_router
@@ -350,9 +354,12 @@ def api_manifest(project_folder: str | None = None) -> list:
         if _run_folder_re.match(pathlib.Path(folder).name):
             folder = str(pathlib.Path(folder).parent)
         try:
-            return generate_manifest(folder, overwrite=True)
+            entries = generate_manifest(folder, overwrite=True)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        # Let /api/zarr serve the run folders the Viewer is about to open.
+        zarr_access.register_run_dirs(pathlib.Path(folder) / str(e.get("folder", "")) for e in entries)
+        return entries
 
     # --- DB fallback ---------------------------------------------------------
     runs = list_runs()
@@ -369,9 +376,12 @@ def api_manifest(project_folder: str | None = None) -> list:
             continue
         seen_folders.add(folder)
         try:
-            entries.extend(generate_manifest(folder, overwrite=False))
+            found = generate_manifest(folder, overwrite=False)
         except Exception as exc:
             print(f"WARNING: could not generate manifest for {folder}: {exc}")
+            continue
+        zarr_access.register_run_dirs(pathlib.Path(folder) / str(e.get("folder", "")) for e in found)
+        entries.extend(found)
     return entries
 
 
@@ -400,25 +410,36 @@ def api_run_manifest(run_id: str) -> list:
 
 
 # ---------------------------------------------------------------------------
-# Zarr file server — serves arbitrary filesystem paths for the browser zarr client
+# Zarr file server — serves files inside run output folders for the browser zarr client
 # ---------------------------------------------------------------------------
 
 @app.get("/api/zarr/{file_path:path}")
 def serve_zarr_file(file_path: str) -> FileResponse:
-    """Serve zarr chunk files and metadata from the filesystem.
+    """Serve zarr chunk files, metadata and QC plots from run output folders.
 
     The browser-side zarrita client (FetchStore) fetches zarr.json metadata and
     chunk files via HTTP. This endpoint maps URL path segments back to absolute
     filesystem paths so those files can be reached.
 
     Example:
-      GET /api/zarr/Users/alice/synthoseis_output/run/store.zarr/zarr.json
-      → serves /Users/alice/synthoseis_output/run/store.zarr/zarr.json
+      GET /api/zarr/Users/alice/synthoseis_output/seismic__0517_2351_a/x.zarr/zarr.json
+      → serves /Users/alice/synthoseis_output/seismic__0517_2351_a/x.zarr/zarr.json
+
+    Only files whose real path is inside a run output folder known to the run DB, a
+    run folder found by ``/api/manifest`` or a ``SYNTHOSEIS_DATA_ROOTS`` folder are
+    served (``api/zarr_access.py``): anything else is ``403``, a missing file inside
+    an allowed folder ``404``.
     """
     import mimetypes as _mimetypes
-    full_path = pathlib.Path("/" + file_path)
-    if not full_path.exists() or not full_path.is_file():
-        raise HTTPException(status_code=404, detail=f"Not found: {full_path}")
+    try:
+        full_path = zarr_access.resolve_served_file(file_path, list_runs)
+    except zarr_access.Forbidden as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Forbidden: {exc}. Set {zarr_access.DATA_ROOTS_ENV} to serve other folders.",
+        ) from None
+    except (FileNotFoundError, OSError, ValueError):
+        raise HTTPException(status_code=404, detail="Not found") from None
     media_type = _mimetypes.guess_type(str(full_path))[0] or "application/octet-stream"
     return FileResponse(str(full_path), media_type=media_type)
 

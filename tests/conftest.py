@@ -48,7 +48,9 @@ def dash_valid_config(tmp_path):
 def dash_db(tmp_path, monkeypatch):
     """Isolated SQLite run database."""
     import api.run_manager as rm
+    from api import zarr_access
 
+    zarr_access.reset()  # /api/zarr allow-list is derived from the (per-test) DB
     path = tmp_path / "runs_test.db"
     monkeypatch.setattr(rm, "DB_PATH", path)
     monkeypatch.setattr(rm, "mark_orphans_failed", lambda: None)

@@ -45,8 +45,9 @@ background jobs end in an explicit `failed` / `timeout` / `cancelled` status wit
 | 7 | `GET /api/runs/{run_id}/inspect?i=&j=&k=` | query | `{index, axes, values{prop:{value,unit,description,array}}, unavailable[{property,reason}]}` |
 | 8 | `GET /api/runs/{run_id}` (existing, extended) | – | run row + `exit_code`, `error_tail`, `log_path` |
 
-Status codes: `200`, `202` (job accepted), `404` (unknown run/job, or run has no output),
-`422` (validation), `429` (preview queue full).
+Status codes: `200`, `202` (job accepted), `403` (`/api/zarr` path outside the run folders),
+`404` (unknown run/job, or run has no output), `409` (`run_id` already used),
+`422` (validation), `429` (preview queue full). See [Security](#security-and-network-exposure).
 
 ---
 
@@ -255,6 +256,36 @@ else absent, or whose array is shorter than `k` (seismic has one sample fewer th
 
 ---
 
+## Security and network exposure
+
+**`GET /api/zarr/{abs path}` is restricted to run output folders.** It maps the URL to the host
+path (`/api/zarr/data/proj/seismic__1201_2150_a/x.zarr/zarr.json` → `/data/proj/seismic__…/x.zarr/zarr.json`)
+for zarrita and the QC-plot links (`arrays[].url`, `qc_plots[].url`, the Viewer tab). A file is
+served only if its **real path** (symlinks resolved) is inside one of:
+
+* the output folder of a run in the run DB (`runs.output_folder`, matched exactly to the run id);
+* a `seismic__<stamp>_<id>` folder found by `GET /api/manifest` in this API process (how the Viewer
+  tab opens projects that were not launched from the dashboard; forgotten on restart, re-registered
+  when the Viewer reloads the manifest);
+* a folder listed in **`SYNTHOSEIS_DATA_ROOTS`** (`:`-separated, e.g.
+  `SYNTHOSEIS_DATA_ROOTS=/data/shared_runs:/scratch/me/proj`).
+
+Anything else — `/api/zarr/etc/passwd`, `..` segments (also `%2e%2e`), symlinks that leave the
+folder, the project folder around a run (`config_*.json`, `run_*.log`) — returns **403**, whether or
+not the file exists; a missing file inside an allowed folder returns 404.
+
+**Run ids** must match `^[A-Za-z0-9._-]{1,64}$` (they name files, folders and a download header).
+`POST /api/runs` with an id that is already used (run DB or an existing `config_<id>.json`) returns
+**409** with `fields.run_id` and writes nothing.
+
+**Bind host.** `python -m api.server` binds **`0.0.0.0`** by default (kept for HPC port-forwarding).
+The API has **no authentication**: anyone who can reach the port can launch simulations (CPU, disk
+writes under any `project_folder` the server user can write), cancel runs, read every run's
+outputs and list `seismic__*` folders via `/api/manifest?project_folder=`. On a shared host prefer
+`--host 127.0.0.1` with an SSH tunnel (`ssh -L 8000:localhost:8000 host`).
+
+---
+
 ## Design decisions
 
 1. **Job manager = subprocess + process group, in-memory state** (not a process pool): the only
@@ -277,5 +308,4 @@ else absent, or whose array is shorter than `k` (seismic has one sample fewer th
   onlap index bug that is seed-dependent and more likely for small `n_samples` (fixed in PR #1,
   `39afd999`, which this branch does not contain). Such a job ends `failed` with the `IndexError` in
   `message`; the default `n_samples=500` has worked for every seed tried. Retry with another `seed`.
-* `/api/zarr/{path}` (existing) serves any absolute path on the host; the new `url` fields use it.
 * Job and live-log state is per-process and in-memory.
