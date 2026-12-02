@@ -67,8 +67,8 @@ Switch to the **Volumes** tab on the run card:
 - Use the **Volume selector** to switch between `seismic_angle_07`,
   `seismic_angle_15`, `geologic_age`, `fault_segments`, etc.
 - Drag the **inline / crossline / depth** sliders to move through the cube.
-- The **Colormap selector** lets you choose a perceptually-uniform colormap
-  (RdBu is the default for seismic).
+- The **Colormap selector** lets you choose RdBu, seismics, Gray, Viridis or
+  Magma (`seismics` is the default) and optionally reverse it.
 
 ## 6. Stop the services
 

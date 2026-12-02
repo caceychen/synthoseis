@@ -26,7 +26,7 @@ vi.mock("react-plotly.js/factory", () => {
         return (
           <div
             data-testid="plotly-heatmap"
-            data-colorscale={(props.data as any)[0]?.colorscale}
+            data-colorscale={JSON.stringify((props.data as any)[0]?.colorscale)}
             data-x-title={(props.layout as any)?.xaxis?.title?.text}
             data-y-title={(props.layout as any)?.yaxis?.title?.text}
           />
@@ -46,6 +46,7 @@ vi.mock("../hooks/useZarrSlice", () => ({
 }));
 
 import SliceViewer from "../components/SliceViewer";
+import { resolveColorscale } from "../components/ColormapSelector";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -93,6 +94,7 @@ describe("SliceViewer", () => {
         sliceType="inline"
         sliceIndex={0}
         colormap="RdBu"
+        reversed={false}
       />
     );
     expect(screen.getByTestId("plotly-heatmap")).toBeInTheDocument();
@@ -106,11 +108,12 @@ describe("SliceViewer", () => {
         sliceType="inline"
         sliceIndex={0}
         colormap="Viridis"
+        reversed={false}
       />
     );
     expect(screen.getByTestId("plotly-heatmap")).toHaveAttribute(
       "data-colorscale",
-      "Viridis"
+      JSON.stringify(resolveColorscale("Viridis", false))
     );
   });
 
@@ -128,6 +131,7 @@ describe("SliceViewer", () => {
         sliceType="inline"
         sliceIndex={0}
         colormap="RdBu"
+        reversed={false}
       />
     );
     expect(document.querySelector(".bp5-spinner")).toBeInTheDocument();
@@ -147,6 +151,7 @@ describe("SliceViewer", () => {
         sliceType="inline"
         sliceIndex={0}
         colormap="RdBu"
+        reversed={false}
       />
     );
     expect(
@@ -162,6 +167,7 @@ describe("SliceViewer", () => {
         sliceType="inline"
         sliceIndex={5}
         colormap="RdBu"
+        reversed={false}
       />
     );
     const chart = screen.getByTestId("plotly-heatmap");
@@ -177,6 +183,7 @@ describe("SliceViewer", () => {
         sliceType="crossline"
         sliceIndex={10}
         colormap="RdBu"
+        reversed={false}
       />
     );
     const chart = screen.getByTestId("plotly-heatmap");
@@ -192,6 +199,7 @@ describe("SliceViewer", () => {
         sliceType="timeslice"
         sliceIndex={25}
         colormap="Greys"
+        reversed={false}
       />
     );
     expect(mockUseZarrSlice).toHaveBeenCalledWith(

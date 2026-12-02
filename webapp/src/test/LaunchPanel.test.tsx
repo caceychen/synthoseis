@@ -13,6 +13,7 @@ import LaunchPanel from "../components/LaunchPanel";
 vi.mock("../api/client", () => ({
   fetchModels: vi.fn().mockResolvedValue(["rpm_example"]),
   submitRun: vi.fn().mockResolvedValue({ run_id: "test-run-123", status: "RUNNING" }),
+  browseDirectory: vi.fn(),
 }));
 
 describe("LaunchPanel — form validation", () => {
@@ -27,8 +28,8 @@ describe("LaunchPanel — form validation", () => {
 
   it("loads default values", async () => {
     render(<LaunchPanel />);
-    // project_folder default
-    expect(screen.getByPlaceholderText("~/synthoseis_output")).toBeInTheDocument();
+    // project_folder defaults to empty (the user must pick one)
+    expect(screen.getByLabelText(/project folder/i)).toHaveValue("");
   });
 
   it("shows thickness error when min >= max", async () => {
@@ -84,7 +85,7 @@ describe("LaunchPanel — form validation", () => {
     render(<LaunchPanel />);
 
     // Change project_folder
-    const projectFolderInput = screen.getByPlaceholderText("~/synthoseis_output");
+    const projectFolderInput = screen.getByLabelText(/project folder/i);
     await user.clear(projectFolderInput);
     await user.type(projectFolderInput, "/custom/path");
     expect(projectFolderInput).toHaveValue("/custom/path");
@@ -93,7 +94,7 @@ describe("LaunchPanel — form validation", () => {
     const loadDefaultsBtn = screen.getByRole("button", { name: /load defaults/i });
     await user.click(loadDefaultsBtn);
 
-    expect(projectFolderInput).toHaveValue("~/synthoseis_output");
+    expect(projectFolderInput).toHaveValue("");
   });
 
   it("calls submitRun with correct data when form is valid", async () => {
@@ -107,6 +108,9 @@ describe("LaunchPanel — form validation", () => {
       expect(screen.queryByText("Loading models…")).not.toBeInTheDocument();
     });
 
+    // project folder is required and empty by default
+    await userEvent.type(screen.getByLabelText(/project folder/i), "/tmp/out");
+
     const runButton = screen.getByRole("button", { name: /run simulation/i });
     expect(runButton).not.toBeDisabled();
 
@@ -115,6 +119,12 @@ describe("LaunchPanel — form validation", () => {
     await waitFor(() => {
       expect(submitRun).toHaveBeenCalledOnce();
     });
+    expect(submitRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        project_folder: "/tmp/out",
+        work_folder: "/tmp/out/work",
+      })
+    );
 
     expect(mockNav).toHaveBeenCalledWith("#/runs/test-run-123/logs");
   });

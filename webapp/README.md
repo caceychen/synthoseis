@@ -26,7 +26,7 @@ webapp/
       RunViewer.tsx        – run inspector with slice viewer
       VolumeSelector.tsx   – Blueprint Select2 grouped by subdir
       SliceViewer.tsx      – react-plotly.js heatmapgl slice viewer
-      ColormapSelector.tsx – colormap picker with per-group defaults
+      ColormapSelector.tsx – colormap picker (default `seismics`) with a Reverse toggle
       MetadataPanel.tsx    – Parameters + Volumes metadata tabs
 ```
 
@@ -150,17 +150,12 @@ export const ZARR_BASE_URL = "./";
 
 ---
 
-## Default Colormaps by Group
+## Colormaps
 
-| Group     | Default colormap |
-|-----------|-----------------|
-| Seismic   | `RdBu`          |
-| Geology   | `Greys`         |
-| Closures  | `Hot`           |
-| Horizons  | `Viridis`       |
-| QC        | `Viridis`       |
-
-The user can override the colormap at any time via the colormap selector.
+The default colormap for every volume group is `seismics`. It can be changed
+at any time via the colormap selector (choices: `RdBu`, `seismics`, `Gray`,
+`Viridis`, `Magma`), with an optional **Reverse** toggle. The choice is
+persisted in `localStorage`.
 
 ---
 
