@@ -4,6 +4,7 @@ import argparse
 import datetime
 import os
 import shutil
+import sys
 import numpy as np
 from numpy.random import default_rng
 import matplotlib.pyplot as plt
@@ -134,8 +135,42 @@ def build_model(user_json: str, run_id, test_mode: int = None, rpm_factors=None,
     return p.work_subfolder
 
 
-if __name__ == "__main__":
-    setup_logging()
+def default_rpm_factors(seed=None) -> dict:
+    """RPM factors for one run (the draws ``main.py`` has always made).
+
+    The layer/RP shift draws are seeded from ``seed`` so that ``--seed N``
+    always produces the same layershiftsamples / RPshiftsamples.
+    """
+    _run_rng = default_rng(seed if seed is not None else None)
+    # Apply randomisation to the rock properties
+    factor_dict = dict()
+    factor_dict["layershiftsamples"] = int(_run_rng.triangular(35, 75, 125))
+    factor_dict["RPshiftsamples"] = int(_run_rng.triangular(5, 11, 20))
+    factor_dict["shalerho_factor"] = 1.0
+    factor_dict["shalevp_factor"] = 1.0
+    factor_dict["shalevs_factor"] = 1.0
+    factor_dict["sandrho_factor"] = 1.0
+    factor_dict["sandvp_factor"] = 1.0
+    factor_dict["sandvs_factor"] = 1.0
+    # Amplitude scaling factors for n, m ,f volumes
+    factor_dict["nearfactor"] = 1.0
+    factor_dict["midfactor"] = 1.0
+    factor_dict["farfactor"] = 1.0
+    return factor_dict
+
+
+def run_builds(config_file, num_runs=1, run_id=None, test_mode=None, seed=None):
+    """Build ``num_runs`` models from ``config_file`` (fresh RPM factors per run)."""
+    for _ in range(num_runs):
+        build_model(
+            config_file, run_id, test_mode, rpm_factors=default_rpm_factors(seed), seed=seed
+        )
+
+
+_RECIPE_ARGS = ("recipe", "preview_only", "yes")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "-t",
@@ -145,40 +180,66 @@ if __name__ == "__main__":
         type=int,
     )
     parser.add_argument(
-        "-c", "--config_file", help="Provide model parameter file", required=True
+        "-c", "--config_file",
+        help="Provide model parameter file (required unless --recipe is given)",
     )
     parser.add_argument(
         "-n", "--num_runs", help="Number of models to create", default=1, type=int
     )
     parser.add_argument("-r", "--run_id", help="Run ID", default=None)
     parser.add_argument("-s", "--seed", help="Random seed for reproducibility", default=None, type=int)
+    # Opt-in recipe entry point (datagenerator/recipe). Without --recipe these
+    # do nothing and the -c path is exactly the legacy one.
+    parser.add_argument(
+        "--recipe", default=None,
+        help="Recipe YAML (alternative to -c): resolved onto its reference config, "
+             "plan printed, then built after confirmation. -s overrides the recipe seed.",
+    )
+    parser.add_argument(
+        "--preview_only", action="store_true", default=False,
+        help="With --recipe: print the plan and exit without building.",
+    )
+    parser.add_argument(
+        "--yes", action="store_true", default=False,
+        help="With --recipe: skip the confirmation prompt (or set SYNTHOSEIS_ASSUME_YES=1).",
+    )
+    return parser
 
-    args = parser.parse_args()
 
-    # Print args
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.recipe is None:
+        if args.config_file is None:
+            # Same message and exit status (2) as the former required=True.
+            parser.error("the following arguments are required: -c/--config_file")
+        if args.preview_only or args.yes:
+            parser.error("--preview_only and --yes need --recipe")
+    elif args.config_file is not None:
+        parser.error("--recipe and -c/--config_file cannot be combined")
+    return args
+
+
+def main(argv=None) -> int:
+    setup_logging()
+    args = parse_args(argv)
+
+    # Print args (the recipe arguments only when a recipe is used, so the
+    # legacy -c output is unchanged)
     print("Input arguments used:")
     for arg in vars(args):
+        if args.recipe is None and arg in _RECIPE_ARGS:
+            continue
         print(f"\t* {arg}: {getattr(args, arg)}")
 
-    for iRun in range(args.num_runs):
-        # Seed the pre-run RPM factor draws from the same seed passed to build_model
-        # so that --seed N always produces the same layershiftsamples / RPshiftsamples.
-        _run_rng = default_rng(args.seed if args.seed is not None else None)
-        # Apply randomisation to the rock properties
-        factor_dict = dict()
-        factor_dict["layershiftsamples"] = int(_run_rng.triangular(35, 75, 125))
-        factor_dict["RPshiftsamples"] = int(_run_rng.triangular(5, 11, 20))
-        factor_dict["shalerho_factor"] = 1.0
-        factor_dict["shalevp_factor"] = 1.0
-        factor_dict["shalevs_factor"] = 1.0
-        factor_dict["sandrho_factor"] = 1.0
-        factor_dict["sandvp_factor"] = 1.0
-        factor_dict["sandvs_factor"] = 1.0
-        # Amplitude scaling factors for n, m ,f volumes
-        factor_dict["nearfactor"] = 1.0
-        factor_dict["midfactor"] = 1.0
-        factor_dict["farfactor"] = 1.0
-        # Build model using the selected rpm factors
-        build_model(
-            args.config_file, args.run_id, args.test_mode, rpm_factors=factor_dict, seed=args.seed
-        )
+    if args.recipe is not None:
+        from datagenerator.recipe.cli import run as run_recipe
+
+        return run_recipe(args, run_builds)
+
+    run_builds(args.config_file, args.num_runs, args.run_id, args.test_mode, args.seed)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

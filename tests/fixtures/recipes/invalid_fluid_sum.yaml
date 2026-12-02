@@ -1,0 +1,5 @@
+reference_rpm: example
+fluid_distribution:
+  brine: 0.6
+  oil: 0.3
+  gas: 0.3

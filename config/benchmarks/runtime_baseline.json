@@ -1,0 +1,14 @@
+{
+  "notes": "Measured synthoseis baseline for datagenerator/recipe/runtime_estimate.py. One run of `main.py --recipe` on config/example.json (salt, QC volumes incl. 0/45 deg, QC plots on) with cube_shape [64, 64, 600], incident_angles [7, 15, 24], seed 4, on the Shell HPC login host, 2026-12-01, wall time and peak RSS from /usr/bin/time -v. Estimates scale linearly with angles and voxels: rough guide only; re-measure on the target machine.",
+  "config": "config/example.json",
+  "seed": 4,
+  "cube_shape": [64, 64, 600],
+  "results": {
+    "3": {
+      "angles": [7, 15, 24],
+      "angle_count": 3,
+      "wall_time_s": 80.4,
+      "peak_rss_gb": 1.85
+    }
+  }
+}

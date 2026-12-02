@@ -1,0 +1,13 @@
+reference_rpm: example
+seed: 10
+angles:
+  explicit: [10, 20, 30]
+noise: high
+fluid_distribution:
+  brine: 0.7
+  oil: 0.3
+  gas: 0.0
+avo_distribution:
+  "III": 0.6
+  "II": 0.4
+preview_mode: geometry

@@ -1,0 +1,7 @@
+reference_rpm: example
+overrides:
+  min_number_faults: 999
+  max_number_faults: 1
+  sand_layer_fraction:
+    max: 0.3
+  max_numbr_faults: 4

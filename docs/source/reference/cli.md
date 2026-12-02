@@ -10,11 +10,17 @@ uv run python main.py [OPTIONS]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--config` | path | required | JSON config file. |
+| `--config` | path | required unless `--recipe` | JSON config file. |
 | `--num_runs` | int | `1` | Number of independent models to generate. |
 | `--run_id` | str | `None` | Label appended to the output directory name. |
 | `--test_mode` | int | `None` | Shrink the cube to N × N (must be ≥ 50). |
-| `--seed` | int | `None` | Fix the random seed for reproducibility. |
+| `--seed` | int | `None` | Fix the random seed for reproducibility. With `--recipe`, overrides the recipe's `seed`. |
+| `--recipe` | path | `None` | Recipe YAML (see `recipes/README.md`) instead of `--config`: resolved onto its reference config, plan printed, then built after confirmation. Cannot be combined with `--config`. |
+| `--preview_only` | flag | off | With `--recipe`: print the plan and exit. |
+| `--yes` | flag | off | With `--recipe`: do not ask for confirmation (also `SYNTHOSEIS_ASSUME_YES=1`; non-interactive stdin never asks). |
+
+Without `--recipe` the three recipe flags are rejected and the command behaves
+exactly as before.
 
 ---
 
