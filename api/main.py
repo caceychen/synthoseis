@@ -47,9 +47,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from api import jobs
 from api import run_manager
 from api.config import SimulationConfig
 from api.routes_config import router as config_router
+from api.routes_preview import router as preview_router
 from api.run_manager import (
     get_run,
     init_db,
@@ -69,7 +71,8 @@ async def lifespan(app: FastAPI):
     init_db()
     mark_orphans_failed()
     yield
-    # Shutdown: no explicit cleanup needed
+    # Shutdown: kill any still-running preview jobs so no worker outlives the API.
+    jobs.shutdown_manager()
 
 
 app = FastAPI(title="Synthoseis Launcher API", lifespan=lifespan)
@@ -103,6 +106,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 
 
 app.include_router(config_router)
+app.include_router(preview_router)
 
 
 # ---------------------------------------------------------------------------
