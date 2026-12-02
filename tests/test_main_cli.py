@@ -6,33 +6,44 @@ import subprocess
 import sys
 
 import pytest
-from numpy.random import default_rng
 
 import main
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 MINI = REPO / "tests" / "fixtures" / "recipes" / "mini_example.yaml"
 
+# Golden (layershiftsamples, RPshiftsamples) per seed. Captured by running the
+# unmodified legacy ``if __name__ == "__main__"`` loop of main.py at 39afd999
+# (fix/small-cube-numpy2-vectorise, before main() / default_rpm_factors()
+# existed) with only build_model stubbed out, in a throwaway worktree; the
+# current code was then checked to give the same values.
+_GOLDEN_SHIFTS = {
+    0: (84, 9),
+    1: (78, 17),
+    5: (95, 14),
+    7: (83, 16),
+    42: (93, 11),
+    2**40: (71, 12),
+}
+# Key order of the legacy factor dict (also captured from 39afd999).
+_FACTOR_KEYS = [
+    "layershiftsamples", "RPshiftsamples", "shalerho_factor", "shalevp_factor",
+    "shalevs_factor", "sandrho_factor", "sandvp_factor", "sandvs_factor",
+    "nearfactor", "midfactor", "farfactor",
+]
 
-def _legacy_calls(config_file, num_runs, run_id, test_mode, seed):
-    """Verbatim copy of the former ``__main__`` loop, recording build_model calls."""
-    calls = []
-    for iRun in range(num_runs):
-        _run_rng = default_rng(seed if seed is not None else None)
-        factor_dict = dict()
-        factor_dict["layershiftsamples"] = int(_run_rng.triangular(35, 75, 125))
-        factor_dict["RPshiftsamples"] = int(_run_rng.triangular(5, 11, 20))
-        factor_dict["shalerho_factor"] = 1.0
-        factor_dict["shalevp_factor"] = 1.0
-        factor_dict["shalevs_factor"] = 1.0
-        factor_dict["sandrho_factor"] = 1.0
-        factor_dict["sandvp_factor"] = 1.0
-        factor_dict["sandvs_factor"] = 1.0
-        factor_dict["nearfactor"] = 1.0
-        factor_dict["midfactor"] = 1.0
-        factor_dict["farfactor"] = 1.0
-        calls.append(((config_file, run_id, test_mode), {"rpm_factors": factor_dict, "seed": seed}))
-    return calls
+
+def _golden_factors(seed):
+    layer, rp = _GOLDEN_SHIFTS[seed]
+    factors = dict.fromkeys(_FACTOR_KEYS, 1.0)
+    factors.update(layershiftsamples=layer, RPshiftsamples=rp)
+    return factors
+
+
+def _expected_calls(config_file, num_runs, run_id, test_mode, seed):
+    """build_model calls the legacy loop made (from the golden values)."""
+    return [((config_file, run_id, test_mode), {"rpm_factors": _golden_factors(seed), "seed": seed})
+            for _ in range(num_runs)]
 
 
 @pytest.fixture
@@ -51,7 +62,8 @@ def recorded(monkeypatch):
 ])
 def test_legacy_path_calls_build_model_exactly_as_before(recorded, argv, expected):
     assert main.main(argv) == 0
-    assert recorded == _legacy_calls(*expected)
+    assert recorded == _expected_calls(*expected)
+    assert all(list(k["rpm_factors"]) == _FACTOR_KEYS for _, k in recorded)
 
 
 def test_legacy_path_without_seed_draws_fresh_factors(recorded):
@@ -61,7 +73,7 @@ def test_legacy_path_without_seed_draws_fresh_factors(recorded):
         assert args == ("cfg.json", None, None) and kwargs["seed"] is None
         f = kwargs["rpm_factors"]
         assert 35 <= f["layershiftsamples"] <= 125 and 5 <= f["RPshiftsamples"] <= 20
-        assert set(f) == set(_legacy_calls("c", 1, None, None, 1)[0][1]["rpm_factors"])
+        assert list(f) == _FACTOR_KEYS
 
 
 def test_legacy_path_prints_only_legacy_args(recorded, capsys):
@@ -74,9 +86,11 @@ def test_legacy_path_prints_only_legacy_args(recorded, capsys):
     assert "recipe" not in out and "preview_only" not in out
 
 
-def test_default_rpm_factors_matches_legacy_draws():
-    for seed in (0, 1, 42, 2**40):
-        assert main.default_rpm_factors(seed) == _legacy_calls("c", 1, None, None, seed)[0][1]["rpm_factors"]
+@pytest.mark.parametrize("seed", sorted(_GOLDEN_SHIFTS))
+def test_default_rpm_factors_matches_legacy_golden(seed):
+    factors = main.default_rpm_factors(seed)
+    assert factors == _golden_factors(seed)
+    assert list(factors) == _FACTOR_KEYS
 
 
 @pytest.mark.parametrize("argv, dest, value", [
@@ -145,7 +159,7 @@ def test_recipe_run_uses_resolved_config_seed_and_legacy_factors(monkeypatch):
     monkeypatch.setattr(main, "setup_logging", lambda: None)
     assert main.main(["--recipe", str(MINI), "--yes", "-n", "2", "-r", "rid"]) == 0
     assert len(recorded) == 2
-    expected = _legacy_calls(None, 2, "rid", None, 7)
+    expected = _expected_calls(None, 2, "rid", None, 7)
     for (args, kwargs), (exp_args, exp_kwargs) in zip(recorded, expected):
         assert args[1:] == exp_args[1:] and kwargs == exp_kwargs
     assert seen_cfg[0] == resolve(load_recipe(MINI)).config
