@@ -190,4 +190,58 @@ describe("GeometryPreview", () => {
     expect(api.get).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: /run geometry preview/i })).not.toBeDisabled();
   });
+
+  it("never overlaps polls while a status request is slow", async () => {
+    api.start.mockResolvedValue(job({ status: "running", elapsed_s: 1 }));
+    let release: () => void = () => {};
+    api.get.mockImplementation(() => new Promise((r) => (release = () => r(job({ status: "running", elapsed_s: 2 })))));
+    render(<GeometryPreview />);
+    await start();
+    await tick();
+    expect(api.get).toHaveBeenCalledTimes(1);
+    await tick(5 * POLL_MS);
+    expect(api.get).toHaveBeenCalledTimes(1); // still waiting for the first one
+    await act(async () => release());
+    await tick();
+    expect(api.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("a late 'running' poll cannot overwrite the cancelled state", async () => {
+    api.start.mockResolvedValue(job({ status: "running", elapsed_s: 1 }));
+    let release: () => void = () => {};
+    api.get.mockImplementation(() => new Promise((r) => (release = () => r(job({ status: "running", elapsed_s: 3 })))));
+    api.cancel.mockResolvedValue(job({ status: "cancelled", message: "Cancelled by user" }));
+    render(<GeometryPreview />);
+    await start();
+    await tick(); // poll in flight
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+    });
+    expect(screen.getByLabelText("Job status")).toHaveTextContent("cancelled");
+    await act(async () => release()); // the old poll answers "running" afterwards
+    await tick(3 * POLL_MS);
+    expect(screen.getByLabelText("Job status")).toHaveTextContent("cancelled");
+    expect(api.get).toHaveBeenCalledTimes(1); // and polling did not restart
+  });
+
+  it("leaving the page cancels an active job", async () => {
+    api.start.mockResolvedValue(job({ status: "running", elapsed_s: 1 }));
+    api.get.mockResolvedValue(job({ status: "running", elapsed_s: 2 }));
+    api.cancel.mockResolvedValue(job({ status: "cancelled" }));
+    const { unmount } = render(<GeometryPreview />);
+    await start();
+    unmount();
+    expect(api.cancel).toHaveBeenCalledWith("j1");
+  });
+
+  it("leaving the page does not cancel a finished job", async () => {
+    api.start.mockResolvedValue(job({ status: "running", elapsed_s: 1 }));
+    api.get.mockResolvedValue(job({ status: "complete", elapsed_s: 2, result: RESULT } as Partial<GeometryJob>));
+    const { unmount } = render(<GeometryPreview />);
+    await start();
+    await tick();
+    await waitFor(() => expect(screen.getByLabelText("Job status")).toHaveTextContent("complete"));
+    unmount();
+    expect(api.cancel).not.toHaveBeenCalled();
+  });
 });
