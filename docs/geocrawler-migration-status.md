@@ -57,16 +57,50 @@ physical rock physics, multi-worker, MDIO output) via
 
 ```bash
 .venv/bin/python -m pytest -q -m "not slow"     # Python fast suite
-.venv/bin/python -m pytest -q -m slow           # end-to-end runs
+.venv/bin/python -m pytest -q -m slow           # end-to-end runs (dashboard, reproducibility, AVA)
 npm --prefix webapp test && npm --prefix webapp run build
-./scripts/dev.sh                                # manual dashboard check
-cd rust && PYO3_PYTHON=../.venv/bin/python cargo +1.85.0 test --workspace
+cd rust && PYO3_PYTHON=$PWD/../.venv/bin/python cargo +1.85.0 test --workspace
 ```
 
-Rust needs ≥ 1.85 (the system 1.76 cannot build current dependencies) and
-`PYO3_PYTHON` pointing at Python ≥ 3.7. Known Rust failure:
-`zoeppritz_fix::legacy_zoeppritz_reproduces_master_33a3a93` (also fails on
-the base branch; uncommitted `Cargo.lock`).
+Rust needs ≥ 1.85 (the system cargo 1.76 cannot parse current crates; this
+also makes `tests/test_mdio_rust_interop.py` fail unless run with
+`RUSTUP_TOOLCHAIN=1.85.0`) and `PYO3_PYTHON` pointing at Python ≥ 3.7.
+
+Rust MDIO bindings (`tests/test_mdio_bindings.py` skips until built):
+
+```bash
+uv pip install --python .venv/bin/python "maturin>=1.7,<2.0"
+RUSTUP_TOOLCHAIN=1.85.0 PYO3_PYTHON=$PWD/.venv/bin/python VIRTUAL_ENV=$PWD/.venv \
+  PATH=$PWD/.venv/bin:$PATH maturin develop --release --manifest-path rust/synthoseis-py/Cargo.toml
+```
+
+Live dashboard on a shared host (the API has no authentication; keep it on
+localhost and off ports already in use):
+
+```bash
+.venv/bin/python -m api.server --host 127.0.0.1 --port 8110 &
+SYNTHOSEIS_API_URL=http://127.0.0.1:8110 webapp/node_modules/.bin/vite --host 127.0.0.1 --port 5190 --strictPort
+```
+
+### Results (2026-12-23, branch `feat/public-rpm-ava-recipes`)
+
+| Check | Result |
+|---|---|
+| Python fast suite (clean worktree) | all pass |
+| Slow end-to-end (recipes, AVA labels, reproducibility, dashboard) | all pass |
+| Webapp tests + build | all pass (large-chunk warning only) |
+| Rust MDIO bindings (maturin) + interop | pass (bindings built with Rust 1.85) |
+| Rust workspace | pass except `zoeppritz_fix::legacy_zoeppritz_reproduces_master_33a3a93` (golden hash; also fails on the base; `rust/Cargo.lock` not committed) |
+| Live dashboard: models list, submit `physical` + `ava_control` run, poll to COMPLETE, manifest | pass; the manifest now lists the 17 `ava/` volumes (group "AVA"; was missing) |
+
+Found during the live check:
+
+- `config/example.json` could not be submitted to the API as is:
+  `sand_on_sand_closures` (read by no code) was removed; `angle_gathers` is
+  still rejected by `api.config.SimulationConfig` on this branch (the
+  angle-gather API work in progress adds it).
+- The dashboard manifest skipped `<run>/ava/`; fixed (`scripts/generate_manifest.py`,
+  `tests/test_manifest_ava.py`).
 
 ## Open decisions
 

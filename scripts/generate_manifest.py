@@ -39,6 +39,7 @@ _SUBDIR_GROUP: dict[str, str] = {
     "geology": "Geology",
     "horizons": "Horizons",
     "closures": "Closures",
+    "ava": "AVA",
 }
 
 # Pattern for run folder names produced by Parameters.py
