@@ -756,6 +756,50 @@ class Parameters:
             raise ValueError(
                 f"ava_labels must be true or false, got {self.ava_labels!r}"
             )
+        # Opt-in (default off): AVA target control. Each oil/gas closure draws
+        # a target class from ava_control.class_distribution and a recipe from
+        # datagenerator.ava.AVA_V0_RECIPES that overrides its rock properties.
+        # Needs an RPM with the recipe interface (e.g. project "physical").
+        from datagenerator.ava import normalise_ava_control_config
+
+        raw_ava_control = d.get("ava_control") or {}
+        if not isinstance(raw_ava_control, dict):
+            raise ValueError(f"ava_control must be an object, got {raw_ava_control!r}")
+        self.ava_control = normalise_ava_control_config(raw_ava_control)
+        if self.ava_control["enabled"]:
+            if not self.ava_control["class_distribution"] and not self.ava_control["depth_overrides"]:
+                raise ValueError("ava_control.enabled needs a non-empty class_distribution")
+            self.ava_control["recipe_applied"] = True
+        # Optional overrides of the "physical" RPM parameters
+        # (rockphysics.rpm_physical.PhysicalParams); ignored by other RPMs.
+        self.physical_rpm = d.get("physical_rpm") or {}
+        if not isinstance(self.physical_rpm, dict):
+            raise ValueError(f"physical_rpm must be an object, got {self.physical_rpm!r}")
+        if self.project == "physical":
+            from rockphysics.rpm_physical import PhysicalParams
+
+            PhysicalParams.from_config(self.physical_rpm)  # fail fast on bad values
+        if self.ava_control["enabled"]:
+            from rockphysics.RockPropertyModels import select_rpm
+
+            from datagenerator.ava import unadmitted_ava_classes
+
+            rpm = select_rpm(self)
+            if not hasattr(rpm, "apply_gassman"):
+                raise ValueError(
+                    f"ava_control.enabled needs an RPM with apply_gassman; project "
+                    f"{self.project!r} has none (use \"physical\")"
+                )
+            requested = set(self.ava_control["class_distribution"])
+            for override in self.ava_control["depth_overrides"]:
+                requested |= set(override["class_distribution"])
+            bad = unadmitted_ava_classes(rpm, requested)
+            if bad:
+                raise ValueError(
+                    f"ava_control requests AVA class(es) {bad} but no recipe reaches them on "
+                    f"the {self.project!r} rock physics; drop them from class_distribution "
+                    "(see docs/ava-recipes-public-rpm.md)"
+                )
 
         _proj_basename = os.path.basename(os.path.normpath(self.project_folder))
         self.gather_store_path = os.path.join(

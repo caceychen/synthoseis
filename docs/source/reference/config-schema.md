@@ -55,6 +55,8 @@ schema is enforced by `api.config.SimulationConfig` (Pydantic v2).
 | `seed_global_numpy_rng` | `bool` | `false` | Also seed NumPy's *global* RNG from the run seed so `*_normalized*` and `*_augmented*` volumes are byte-reproducible for a given `--seed` (see below). Changes those volumes relative to legacy runs, which are unseeded. |
 | `fault_count_from_config` | `bool` | `false` | Opt in to honouring `min_number_faults` / `max_number_faults` in **every** fault mode (see below). Leave `false` to reproduce legacy output exactly. |
 | `ava_labels` | `bool` | `false` | Also write measured AVA class labels, Shuey intercept/gradient and closure AVA semantics to `<run>/ava/` (see below). Extra outputs only; all other volumes are unchanged. |
+| `ava_control` | `object` | off | Opt-in AVA target control: each oil/gas closure draws a target class and a recipe that sets its rock properties (see below). Needs `"project": "physical"`. |
+| `physical_rpm` | `object` | `{}` | Overrides of the `physical` rock-physics model parameters (see below). |
 
 ### `fault_count_from_config`
 
@@ -98,9 +100,40 @@ model angles (0° and 45° when `model_qc_volumes` is on); the attrs record
 `angles_deg`, `near_angle_deg`, `far_angle_deg`. Labels are zeroed above depth
 horizon 1 minus 5 samples. The step only reads existing volumes and draws no
 random numbers, so every other output is byte-identical with the flag on or
-off. Assigning *target* AVA classes per closure (geocrawler's AVA recipes) is
-not wired yet: it needs a rock-physics model that applies recipe saturations
-and porosity shifts.
+off.
+
+### `ava_control`
+
+```json
+"project": "physical",
+"ava_control": {"enabled": true, "class_distribution": {"III": 2, "IIp": 1, "IV": 1},
+                "depth_overrides": [{"min_depth": 0, "max_depth": 1500, "class_distribution": {"IV": 1}}]}
+```
+
+Each oil/gas closure draws a target class from `class_distribution` (weights,
+normalised; the first matching `depth_overrides` entry, by closure top depth,
+wins) and a jittered recipe from `datagenerator.ava.AVA_V0_RECIPES`. The
+recipe's porosity shift, hydrocarbon saturation and overlying-shale Vp factor
+replace the closure's sand properties. The run additionally writes
+`ava_target_body`, `ava_target_interface`, `ava_mechanism_body` and
+`ava_closure_id` to `<run>/ava/` (plus the `ava_labels` stores); the recipes
+used are logged under `ava_recipes`. Random draws come from a reserved seed
+stream, so runs without `ava_control` are unchanged.
+
+Validated at start-up: a non-empty class distribution, an RPM with recipe
+support (`physical`), and every requested class reachable by a recipe on that
+RPM. With default `physical` parameters only **III, IIp and IV** are reachable;
+I and II are rejected. Calibration and limits: `docs/ava-recipes-public-rpm.md`.
+
+### `physical_rpm`
+
+Parameters of `"project": "physical"` (`rockphysics/rpm_physical.py`), all
+optional, defaults equal to the Rust model: `t_seabed` (4 °C), `t_gradient`
+(30 °C/km), `salinity` (0.035), `gas_gravity` (0.6), `oil_api` (32), `oil_gor`
+(100 L/L), `gas_saturation` / `oil_saturation` (0.8), `rho_w` (1.03),
+`water_depth_m` (set by the pipeline to the mean seabed depth), and `sand` /
+`shale` objects with `phi0`, `athy_c`, `k_m`, `mu_m`, `rho_m`, `phi_c`, `coord`.
+Unknown keys and out-of-range values are rejected.
 
 ### Reproducibility and run metadata
 

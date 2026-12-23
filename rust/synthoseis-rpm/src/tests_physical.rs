@@ -304,3 +304,32 @@ fn live_oil_density_is_rho_g_at_saturation() {
     assert_eq!(rho, rho_g);
     assert!((rho - 0.74448).abs() < 5e-5, "live oil ρ = {rho}");
 }
+
+/// Writes the Python parity fixture `tests/fixtures/physical_rpm_reference.json`
+/// (end-member ρ, Vp, Vs, φ in f64 on a depth / water-depth grid). Run with
+/// `cargo test -p synthoseis-rpm write_python_parity_fixture -- --ignored`.
+#[test]
+#[ignore]
+fn write_python_parity_fixture() {
+    let p = PhysParams::default();
+    let mut rows = Vec::new();
+    for (lith_name, lith) in [("shale", p.shale), ("sand", p.sand)] {
+        let fluids: &[(&str, PoreFluid)] = if lith_name == "shale" {
+            &[("brine", PoreFluid::Brine)]
+        } else {
+            &[("brine", PoreFluid::Brine), ("oil", PoreFluid::Oil), ("gas", PoreFluid::Gas)]
+        };
+        for &(fname, fluid) in fluids {
+            for w in [0.0, 300.0, 1000.0, 2500.0] {
+                for z in [0.0, 50.0, 250.0, 800.0, 1500.0, 2000.0, 2500.0, 3700.0, 6000.0] {
+                    let ((rho, vp, vs), phi) = end_member_f64(&lith, fluid, z, w, &p);
+                    rows.push(format!(
+                        "{{\"lith\":\"{lith_name}\",\"fluid\":\"{fname}\",\"z\":{z},\"w\":{w},\"rho\":{rho:e},\"vp\":{vp:e},\"vs\":{vs:e},\"phi\":{phi:e}}}"
+                    ));
+                }
+            }
+        }
+    }
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/physical_rpm_reference.json");
+    std::fs::write(path, format!("{{\"generator\":\"synthoseis-rpm tests_physical::write_python_parity_fixture\",\"rows\":[\n{}\n]}}\n", rows.join(",\n"))).unwrap();
+}

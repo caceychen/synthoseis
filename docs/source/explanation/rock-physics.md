@@ -30,6 +30,13 @@ The trends are typically low-order polynomials fit to well-log data from the
 target basin. See `rockphysics/rpm_example.py` for the reference
 implementation.
 
+`"project": "physical"` (`rockphysics/rpm_physical.py`) is different: instead
+of fitted trends it computes every end-member from published rock physics
+(Athy compaction, soft-sand frame, Batzle-Wang fluids, Gassmann), the same
+model as the Rust engine (`docs/rock-physics-physical.md`). It is the only
+built-in RPM with `apply_gassman(..., gas_saturation, oil_saturation,
+porosity_shift)`, which AVA target control (`ava_control`) needs.
+
 ## Zoeppritz equations
 
 Reflection coefficients are computed per-interface using the exact Zoeppritz

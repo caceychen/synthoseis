@@ -155,6 +155,10 @@ def select_rpm(cfg):
 
         print("Using the RPMTagilsk trends")
         rpm = RPMTagilsk(cfg)
+    elif cfg.project == "physical":
+        from rockphysics.rpm_physical import RPMPhysical
+
+        rpm = RPMPhysical(cfg)
     else:
         print("No rock property model defined in select_rpm")
         print("Exiting code")

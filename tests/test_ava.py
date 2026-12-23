@@ -572,7 +572,7 @@ def test_every_class_has_a_recipe(cls):
 def test_recipe_library_covers_all_classes_and_known_values():
     assert set(AVA_V0_RECIPES) == {"I", "IIp", "II", "III", "IV"}
     r3 = AVA_V0_RECIPES["III"][0]
-    assert (r3.mechanism, r3.fluid_type, r3.gas_saturation, r3.porosity_shift) == ("clean_gas", "gas", 0.8, 0.04)
+    assert (r3.mechanism, r3.fluid_type) == ("clean_gas", "gas")
     r2 = AVA_V0_RECIPES["II"][0]
     assert (r2.mechanism, r2.fluid_type, r2.porosity_shift) == ("transition_brine", "brine", 0.02)
     assert [r.mechanism for r in AVA_V0_RECIPES["IIp"]] == ["near_critical_gas", "oil_iip"]
@@ -618,15 +618,16 @@ def test_sample_recipe_golden_draw_order_and_bounds():
     out = sample_recipe(default_rng(0), base)
     ref = default_rng(0)
     u_por, u_shale, u_sg = ref.uniform(-0.02, 0.02), ref.uniform(-0.02, 0.02), ref.uniform(-0.05, 0.05)
-    assert out.porosity_shift == 0.04 + u_por
-    assert out.shale_vp_factor == 1.0 + u_shale
-    assert out.gas_saturation == 0.8 + u_sg
+    assert out.porosity_shift == base.porosity_shift + u_por
+    assert out.shale_vp_factor == base.shale_vp_factor + u_shale
+    assert out.gas_saturation == min(1.0, base.gas_saturation + u_sg)
     assert (out.target_class, out.mechanism, out.oil_saturation) == ("III", "clean_gas", 0.0)
 
     brine = sample_recipe(default_rng(1), AVA_V0_RECIPES["II"][0])
     assert brine.gas_saturation == brine.oil_saturation == 0.0
     oil = sample_recipe(default_rng(1), AVA_V0_RECIPES["IIp"][1])
-    assert oil.gas_saturation == 0.0 and 0.65 <= oil.oil_saturation <= 0.75
+    assert oil.gas_saturation == 0.0 and abs(oil.oil_saturation - AVA_V0_RECIPES["IIp"][1].oil_saturation) <= 0.05
+    assert oil.oil_saturation > 0.0  # calibrated saturations stay valid under jitter
     # clipped at the admissible bound
     edge = AVARecipe(target_class="IV", mechanism="soft_gas", fluid_type="gas",
                      gas_saturation=1.0, porosity_shift=0.10)

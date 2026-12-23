@@ -76,6 +76,11 @@ class SimulationConfig(BaseModel):
     cleanup_intermediates: bool = True
     seed_global_numpy_rng: bool = False
     ava_labels: bool = False
+    #: Opt-in AVA target control and "physical" RPM overrides; validated in
+    #: depth by datagenerator.Parameters. Omitted from the run config when unset.
+    ava_control: dict | None = None
+    physical_rpm: dict | None = None
+
     @model_validator(mode="after")
     def thickness_ordering(self) -> "SimulationConfig":
         if self.thickness_min >= self.thickness_max:
@@ -118,6 +123,9 @@ class SimulationConfig(BaseModel):
     def to_config_json(self) -> dict:
         """Serialise to the exact dict structure Parameters.__init__ expects."""
         d = self.model_dump(exclude={"run_id", "seed"})
+        for key in ("ava_control", "physical_rpm"):
+            if d.get(key) is None:
+                d.pop(key, None)
         d["sand_layer_fraction"] = {
             "min": self.sand_layer_fraction.min,
             "max": self.sand_layer_fraction.max,

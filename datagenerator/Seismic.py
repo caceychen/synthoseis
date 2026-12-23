@@ -1,5 +1,6 @@
-import os
 import itertools
+import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from numpy.random import default_rng
@@ -98,6 +99,11 @@ class SeismicVolume(Geomodel):
 
         """
         rpm = select_rpm(self.cfg)
+        if hasattr(rpm, "set_water_depth"):
+            # Pore pressure needs the water column; use the run's mean seabed (m).
+            seabed = np.asarray(self.faults.faulted_depth_maps[..., 0], dtype=np.float64)
+            if np.any(np.isfinite(seabed)):
+                rpm.set_water_depth(float(np.nanmean(seabed)))
         self.build_property_models_randomised_depth(rpm, mixing_method=mixing_method)
 
     def bandlimit_volumes_wavelets(self, n_wavelets=10):
@@ -253,7 +259,7 @@ class SeismicVolume(Geomodel):
         normalised_cumsum = self.postprocess_rfc_cubes(
             self.rfc_noise_added[:], "", stack=True
         )
-        if getattr(self.cfg, "ava_labels", False):
+        if getattr(self.cfg, "ava_labels", False) or hasattr(self, "ava_targets"):
             # Opt-in, read-only on existing volumes; no RNG draws.
             self.write_ava_label_volumes(normalised_cumsum)
         self.apply_augmentations(normalised_cumsum, name="cumsum")
@@ -332,6 +338,32 @@ class SeismicVolume(Geomodel):
             validity_body, "label",
             {"description": "1 inside oil or gas closures (model time axis, as closures/)"},
         )
+        targets = getattr(self, "ava_targets", None)
+        if targets is not None:
+            from datagenerator.ava import AVA_V0_MECHANISM_CODES
+
+            target_attrs = {"encoding": AVA_LABEL_ENCODING, "source": "ava_control recipe assignment"}
+            volumes["ava_target_body"] = (
+                targets["ava_target_body"], "label",
+                {**target_attrs, "description": "target AVA class of each recipe closure body"},
+            )
+            volumes["ava_target_interface"] = (
+                targets["ava_target_interface"], "label",
+                {**target_attrs, "description": "target AVA class at the top interface of each recipe closure"},
+            )
+            volumes["ava_validity_body"] = (
+                targets["ava_validity_body"], "label",
+                {"description": "1 inside closures that carry a recipe"},
+            )
+            volumes["ava_mechanism_body"] = (
+                targets["ava_mechanism_body"], "label",
+                {"encoding": {str(v): k for k, v in AVA_V0_MECHANISM_CODES.items()},
+                 "description": "recipe mechanism of each recipe closure body (0 none)"},
+            )
+            volumes["ava_closure_id"] = (
+                targets["closure_id"], "label",
+                {"description": "recipe closure id (matches the ava_recipes log entry; 0 none)"},
+            )
         return write_ava_volumes(self.cfg.work_subfolder, volumes, common)
 
     def _scale_seismic(self, data):
@@ -784,6 +816,13 @@ class SeismicVolume(Geomodel):
         mixed_properties.vp_ff = np.copy(mixed_properties.vp)
         mixed_properties.vs_ff = np.copy(mixed_properties.vs)
 
+        ava_recipes_on = bool(getattr(self.cfg, "ava_control", {}).get("enabled"))
+        if ava_recipes_on:
+            # Pure-shale properties, so recipe sands are re-mixed with shale.
+            mixed_properties.shale_rho = np.zeros_like(lith)
+            mixed_properties.shale_vp = np.zeros_like(lith)
+            mixed_properties.shale_vs = np.zeros_like(lith)
+
         delta_z_lyrs = []
         delta_z_shales = []
         delta_z_brine_sands = []
@@ -1075,6 +1114,10 @@ class SeismicVolume(Geomodel):
                         + "\n*********************"
                     )
 
+        # AVA target control (opt-in): recipe closures get recipe rock properties
+        if ava_recipes_on:
+            self.apply_ava_recipes(rpm, mixed_properties, depth, net_to_gross)
+
         # overwrite rho, vp, vs for salt if required
         if self.cfg.include_salt:
             # Salt. Set lith = 2.0
@@ -1128,6 +1171,62 @@ class SeismicVolume(Geomodel):
         if self.cfg.model_qc_volumes:
             self.write_property_volumes_to_disk()
 
+    def apply_ava_recipes(self, rpm, props, depth, net_to_gross):
+        """Assign an AVA target class and recipe to each oil/gas closure and
+        override its rock properties (opt-in ``ava_control.enabled``).
+
+        Draws only from the reserved ``cfg.ava_ss`` stream, so the other
+        random streams (and every output of a run without ``ava_control``)
+        are unchanged. Stores the target / mechanism / closure-id volumes on
+        ``self.ava_targets`` for ``write_ava_label_volumes``.
+        """
+        from datagenerator.ava import (
+            AVA_V0_RECIPES,
+            apply_v0_recipes_to_cube,
+            build_ava_semantic_labels,
+        )
+
+        (
+            _interface_top,
+            target_interface,
+            target_body,
+            validity_body,
+            mechanism_body,
+            assignments,
+            closure_ids,
+        ) = build_ava_semantic_labels(
+            self.traps.oil_closures[:],
+            self.traps.gas_closures[:],
+            ava_control=self.cfg.ava_control,
+            rng=default_rng(self.cfg.ava_ss),
+            digi=self.cfg.digi,
+            recipes=AVA_V0_RECIPES,
+        )
+        shale = ElasticProperties3D()
+        shale.rho, shale.vp, shale.vs = props.shale_rho, props.shale_vp, props.shale_vs
+        counts = apply_v0_recipes_to_cube(
+            props, closure_ids, assignments, rpm, depth, net_to_gross, shale
+        )
+        self.ava_targets = {
+            "ava_target_body": target_body,
+            "ava_target_interface": target_interface,
+            "ava_validity_body": validity_body,
+            "ava_mechanism_body": mechanism_body,
+            "closure_id": closure_ids,
+            "assignments": assignments,
+        }
+        summary = {
+            int(cid): {**vars(r), "voxels": counts.get(int(cid), 0)}
+            for cid, r in assignments.items()
+        }
+        self.cfg.write_to_logfile(
+            f"ava_recipes: {summary}",
+            mainkey="model_parameters",
+            subkey="ava_recipes",
+            val=json.dumps(summary),
+        )
+        return counts
+
     def water_properties(self, lith, properties):
         i, j, k = np.where(lith < 0.0)
         properties.rho[i, j, k] = 1.028
@@ -1180,6 +1279,10 @@ class SeismicVolume(Geomodel):
         props.vp_ff[i, j, k] = shales.vp  # * _ng
         props.vs[i, j, k] = shales.vs  # * _ng
         props.vs_ff[i, j, k] = shales.vs  # * _ng
+        if hasattr(props, "shale_rho"):
+            props.shale_rho[i, j, k] = shales.rho
+            props.shale_vp[i, j, k] = shales.vp
+            props.shale_vs[i, j, k] = shales.vs
         # props.sum_net[i, j, k] = _ng
 
         if self.cfg.verbose and z > self.first_random_lyr:
