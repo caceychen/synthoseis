@@ -66,7 +66,7 @@ def test_zoeppritz_numba_matches_reference(angles):
     ref = _reference(vp, vs, rho, angles)
 
     out = np.empty_like(ref)
-    compute_rfc_volumes(vp, vs, rho, angles, out)
+    compute_rfc_volumes(vp, vs, rho, angles, out, exact=False)  # legacy reference
 
     np.testing.assert_allclose(out, ref, atol=ATOL_BULK, rtol=RTOL)
 
@@ -89,7 +89,7 @@ def test_zoeppritz_numba_handles_post_critical_angles():
     angles = [40.0]
     ref = _reference(vp, vs, rho, angles)
     out = np.empty_like(ref)
-    compute_rfc_volumes(vp, vs, rho, angles, out)
+    compute_rfc_volumes(vp, vs, rho, angles, out, exact=False)  # legacy reference
 
     assert np.all(np.isfinite(out)), "numba kernel produced non-finite values"
     np.testing.assert_allclose(out, ref, atol=ATOL_BULK, rtol=RTOL)
@@ -108,7 +108,7 @@ def test_zoeppritz_numba_large_random_fixture_median_is_float32_precision():
     angles = list(np.linspace(0.0, 40.0, 20))
     ref = _reference(vp, vs, rho, angles)
     out = np.empty_like(ref)
-    compute_rfc_volumes(vp, vs, rho, angles, out)
+    compute_rfc_volumes(vp, vs, rho, angles, out, exact=False)  # legacy reference
 
     assert np.all(np.isfinite(out))
 

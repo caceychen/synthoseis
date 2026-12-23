@@ -153,7 +153,7 @@ def normalise_ava_control_config(config):
         )
 
     depth_overrides.sort(key=lambda item: (item["min_depth"] is None, item["min_depth"], item["name"]))
-    scheme = config.get("class_scheme", "legacy")
+    scheme = config.get("class_scheme", "textbook")
     if scheme not in AVA_CLASS_SCHEMES:
         raise ValueError(f"ava_control.class_scheme must be one of {AVA_CLASS_SCHEMES}, got {scheme!r}")
     fluid_policy = config.get("fluid_policy", "match")
@@ -293,6 +293,26 @@ def _draw_target_ava_label(rng, class_distribution):
 MAX_RECIPE_DRAWS = 20
 
 
+def _choose_recipe(rng, recipe_list, closure_fluid, fluid_policy, top_depth, depth_gate, recipe_check):
+    """A jittered recipe for one closure, or ``None``.
+
+    Filters by fluid (``fluid_policy`` "match") and by the mechanism depth
+    window (``depth_gate``); with ``recipe_check`` redraws up to
+    ``MAX_RECIPE_DRAWS`` times until a jittered recipe passes.
+    """
+    if fluid_policy == "match":
+        recipe_list = [r for r in recipe_list if r.fluid_type == closure_fluid]
+    if recipe_list and depth_gate:
+        recipe_list = [r for r in recipe_list if _recipe_depth_valid(r, top_depth)] or recipe_list
+    if not recipe_list:
+        return None
+    for _ in range(MAX_RECIPE_DRAWS if recipe_check else 1):
+        recipe = sample_recipe(rng, recipe_list[int(rng.integers(len(recipe_list)))])
+        if recipe_check is None or recipe_check(recipe, top_depth):
+            return recipe
+    return None
+
+
 def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=None, digi=1,
                               recipes=None, depth_bml=None, recipe_check=None):
     """Build AVA semantic labels, optionally with per-closure target classes.
@@ -321,8 +341,9 @@ def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=
 
     ``recipe_check(recipe, depth_m) -> bool`` (optional) certifies each
     jittered recipe at the closure's top depth; a miss is redrawn up to
-    ``MAX_RECIPE_DRAWS`` times, after which the closure gets no target and
-    no recipe (it keeps its baseline properties).
+    ``MAX_RECIPE_DRAWS`` times. If no recipe of the drawn class passes, the
+    class is drawn again from the other requested classes; if none passes,
+    the closure gets no target and keeps its baseline properties.
     """
     interface_top, ava_target_interface, ava_target_body, ava_validity_body = build_baseline_ava_semantic_labels(
         oil_closures, gas_closures
@@ -368,8 +389,19 @@ def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=
                 top_depth = float(np.min(np.where(closure_mask)[2]) * digi)
             else:
                 top_depth = float(np.min(np.asarray(depth_bml)[closure_mask]))
-            class_distribution = _select_ava_distribution(ava_control, top_depth)
+            class_distribution = dict(_select_ava_distribution(ava_control, top_depth))
             target_label = _draw_target_ava_label(rng, class_distribution)
+            recipe = None
+            while want_recipes and target_label != 0:
+                canonical_class = _CODE_TO_CANONICAL_NAME.get(int(target_label))
+                recipe = _choose_recipe(rng, recipes.get(canonical_class) or [], closure_fluid,
+                                        fluid_policy, top_depth, depth_bml is not None, recipe_check)
+                if recipe is not None or recipe_check is None:
+                    break
+                # No recipe of this class works at this closure's depth: draw
+                # again from the other requested classes (renormalised).
+                class_distribution.pop(canonical_class, None)
+                target_label = _draw_target_ava_label(rng, class_distribution)
             if target_label == 0:
                 continue
 
@@ -382,33 +414,11 @@ def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=
             closure_interface = compute_interface_top_mask(closure_mask)
             ava_target_interface[closure_interface > 0] = target_label
 
-            if want_recipes:
-                canonical_class = _CODE_TO_CANONICAL_NAME.get(int(target_label))
-                recipe_list = recipes.get(canonical_class) if canonical_class else None
-                if recipe_list and fluid_policy == "match":
-                    recipe_list = [r for r in recipe_list if r.fluid_type == closure_fluid]
-                if recipe_list and depth_bml is not None:
-                    recipe_list = [r for r in recipe_list if _recipe_depth_valid(r, top_depth)] or recipe_list
-                recipe = None
-                for _ in range(MAX_RECIPE_DRAWS if (recipe_list and recipe_check) else 1):
-                    if not recipe_list:
-                        break
-                    base_recipe = recipe_list[int(rng.integers(len(recipe_list)))]
-                    recipe = sample_recipe(rng, base_recipe)
-                    if recipe_check is None or recipe_check(recipe, top_depth):
-                        break
-                    recipe = None
-                if recipe_check is not None and recipe is None:
-                    closure_id_labels[closure_mask] = 0
-                    ava_target_body[closure_mask] = 0
-                    ava_validity_body[closure_mask] = 0
-                    ava_target_interface[closure_interface > 0] = 0
-                    continue
-                if recipe is not None:
-                    closure_ava_assignments[global_id] = recipe
-                    mechanism_code = AVA_V0_MECHANISM_CODES.get(recipe.mechanism, 0)
-                    if mechanism_code:
-                        ava_mechanism_body[closure_mask] = mechanism_code
+            if recipe is not None:
+                closure_ava_assignments[global_id] = recipe
+                mechanism_code = AVA_V0_MECHANISM_CODES.get(recipe.mechanism, 0)
+                if mechanism_code:
+                    ava_mechanism_body[closure_mask] = mechanism_code
 
     if want_recipes:
         return (interface_top, ava_target_interface, ava_target_body,
@@ -582,25 +592,25 @@ AVA_V0_RECIPES: dict = {
     # hit rate (config/benchmarks/ava_calibration_physical.csv). A run keeps the
     # recipes admitted on its own RPM, scheme and Zoeppritz form.
     "III": [
-        AVARecipe(  # default/textbook 0.90/0.62
+        AVARecipe(  # default/textbook 0.90/0.70
             target_class="III", mechanism="clean_gas", fluid_type="gas",
-            gas_saturation=0.45, oil_saturation=0.0,
+            gas_saturation=0.9, oil_saturation=0.0,
             porosity_shift=-0.04, shale_vp_factor=1.0,
         ),
-        AVARecipe(  # default/legacy 0.50/0.05
+        AVARecipe(  # default/legacy 0.52/0.05
             target_class="III", mechanism="clean_gas", fluid_type="gas",
-            gas_saturation=1.0, oil_saturation=0.0,
+            gas_saturation=0.95, oil_saturation=0.0,
             porosity_shift=-0.06, shale_vp_factor=0.98,
+        ),
+        AVARecipe(  # stiff_mudrock/legacy 0.59/0.28
+            target_class="III", mechanism="clean_gas", fluid_type="gas",
+            gas_saturation=0.75, oil_saturation=0.0,
+            porosity_shift=0.04, shale_vp_factor=1.06,
         ),
         AVARecipe(  # stiff_mudrock/textbook 0.95/0.72
             target_class="III", mechanism="clean_gas", fluid_type="gas",
             gas_saturation=1.0, oil_saturation=0.0,
             porosity_shift=0.04, shale_vp_factor=1.0,
-        ),
-        AVARecipe(  # stiff_mudrock/legacy 0.57/0.28
-            target_class="III", mechanism="clean_gas", fluid_type="gas",
-            gas_saturation=1.0, oil_saturation=0.0,
-            porosity_shift=0.04, shale_vp_factor=1.06,
         ),
     ],
     "II": [
@@ -614,7 +624,7 @@ AVA_V0_RECIPES: dict = {
             gas_saturation=0.0, oil_saturation=0.0,
             porosity_shift=0.0, shale_vp_factor=1.1,
         ),
-        AVARecipe(  # stiff_mudrock/legacy 0.77/0.62
+        AVARecipe(  # stiff_mudrock/legacy 0.76/0.57
             target_class="II", mechanism="transition_brine", fluid_type="brine",
             gas_saturation=0.0, oil_saturation=0.0,
             porosity_shift=0.0, shale_vp_factor=1.16,
@@ -629,14 +639,14 @@ AVA_V0_RECIPES: dict = {
             gas_saturation=0.1, oil_saturation=0.0,
             porosity_shift=-0.1, shale_vp_factor=0.98,
         ),
-        AVARecipe(  # default/legacy 0.60/0.00
+        AVARecipe(  # default/legacy 0.59/0.00
             target_class="II", mechanism="dim_gas", fluid_type="gas",
-            gas_saturation=0.75, oil_saturation=0.0,
+            gas_saturation=0.65, oil_saturation=0.0,
             porosity_shift=-0.1, shale_vp_factor=1.0,
         ),
-        AVARecipe(  # stiff_mudrock/legacy 0.80/0.00
+        AVARecipe(  # stiff_mudrock/legacy 0.75/0.00
             target_class="II", mechanism="dim_gas", fluid_type="gas",
-            gas_saturation=0.8, oil_saturation=0.0,
+            gas_saturation=0.65, oil_saturation=0.0,
             porosity_shift=0.03, shale_vp_factor=1.0,
         ),
         AVARecipe(  # default/textbook 0.60/0.05
@@ -649,18 +659,23 @@ AVA_V0_RECIPES: dict = {
             gas_saturation=0.0, oil_saturation=1.0,
             porosity_shift=-0.08, shale_vp_factor=1.02,
         ),
-        AVARecipe(  # stiff_mudrock/textbook 0.59/0.25
+        AVARecipe(  # stiff_mudrock/textbook 0.58/0.25
             target_class="II", mechanism="dim_oil", fluid_type="oil",
             gas_saturation=0.0, oil_saturation=0.1,
             porosity_shift=0.02, shale_vp_factor=1.02,
         ),
-        AVARecipe(  # stiff_mudrock/legacy 0.84/0.20
+        AVARecipe(  # stiff_mudrock/legacy 0.81/0.17
             target_class="II", mechanism="dim_oil", fluid_type="oil",
-            gas_saturation=0.0, oil_saturation=1.0,
+            gas_saturation=0.0, oil_saturation=0.8,
             porosity_shift=0.04, shale_vp_factor=1.0,
         ),
     ],
     "I": [
+        AVARecipe(  # stiff_mudrock/textbook 1.00/1.00
+            target_class="I", mechanism="hard_oil", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=0.1,
+            porosity_shift=-0.07, shale_vp_factor=1.0,
+        ),
         AVARecipe(  # default/textbook 1.00/1.00
             target_class="I", mechanism="hard_oil", fluid_type="oil",
             gas_saturation=0.0, oil_saturation=0.1,
@@ -673,9 +688,9 @@ AVA_V0_RECIPES: dict = {
             gas_saturation=0.1, oil_saturation=0.0,
             porosity_shift=-0.03, shale_vp_factor=1.0,
         ),
-        AVARecipe(  # stiff_mudrock/textbook 1.00/1.00
+        AVARecipe(  # stiff_mudrock/textbook 0.99/0.93
             target_class="IIp", mechanism="near_critical_gas", fluid_type="gas",
-            gas_saturation=0.1, oil_saturation=0.0,
+            gas_saturation=0.5, oil_saturation=0.0,
             porosity_shift=-0.04, shale_vp_factor=1.0,
         ),
         AVARecipe(  # default/legacy 1.00/1.00
@@ -683,14 +698,19 @@ AVA_V0_RECIPES: dict = {
             gas_saturation=0.1, oil_saturation=0.0,
             porosity_shift=-0.1, shale_vp_factor=0.88,
         ),
-        AVARecipe(  # default/textbook 1.00/0.97
+        AVARecipe(  # default/textbook 0.58/0.00
             target_class="IIp", mechanism="near_critical_gas", fluid_type="gas",
-            gas_saturation=0.2, oil_saturation=0.0,
-            porosity_shift=-0.1, shale_vp_factor=0.84,
+            gas_saturation=0.35, oil_saturation=0.0,
+            porosity_shift=-0.1, shale_vp_factor=0.86,
         ),
-        AVARecipe(  # stiff_mudrock/legacy 1.00/0.97; stiff_mudrock/textbook 0.99/0.90
+        AVARecipe(  # stiff_mudrock/legacy 1.00/0.97
             target_class="IIp", mechanism="oil_iip", fluid_type="oil",
             gas_saturation=0.0, oil_saturation=0.1,
+            porosity_shift=-0.02, shale_vp_factor=1.0,
+        ),
+        AVARecipe(  # stiff_mudrock/textbook 0.97/0.72
+            target_class="IIp", mechanism="oil_iip", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=0.45,
             porosity_shift=-0.02, shale_vp_factor=1.0,
         ),
         AVARecipe(  # default/legacy 1.00/1.00
@@ -698,24 +718,24 @@ AVA_V0_RECIPES: dict = {
             gas_saturation=0.0, oil_saturation=0.1,
             porosity_shift=-0.1, shale_vp_factor=1.0,
         ),
-        AVARecipe(  # default/textbook 0.93/0.72
+        AVARecipe(  # default/textbook 0.68/0.03
             target_class="IIp", mechanism="oil_iip", fluid_type="oil",
-            gas_saturation=0.0, oil_saturation=0.85,
+            gas_saturation=0.0, oil_saturation=1.0,
             porosity_shift=-0.1, shale_vp_factor=0.94,
         ),
     ],
     "IV": [
-        AVARecipe(  # default/legacy 0.99/0.85
+        AVARecipe(  # default/legacy 1.00/0.95
             target_class="IV", mechanism="soft_gas", fluid_type="gas",
             gas_saturation=1.0, oil_saturation=0.0,
             porosity_shift=0.0, shale_vp_factor=1.0,
         ),
         AVARecipe(  # default/textbook 0.78/0.00
             target_class="IV", mechanism="soft_gas", fluid_type="gas",
-            gas_saturation=0.75, oil_saturation=0.0,
-            porosity_shift=0.05, shale_vp_factor=1.0,
+            gas_saturation=1.0, oil_saturation=0.0,
+            porosity_shift=0.04, shale_vp_factor=1.0,
         ),
-        AVARecipe(  # stiff_mudrock/legacy 0.81/0.00
+        AVARecipe(  # stiff_mudrock/legacy 0.84/0.00
             target_class="IV", mechanism="soft_gas", fluid_type="gas",
             gas_saturation=1.0, oil_saturation=0.0,
             porosity_shift=0.1, shale_vp_factor=1.0,
@@ -767,14 +787,14 @@ def sample_recipe(rng, recipe):
 # Scalar Zoeppritz + intercept/gradient classification (no RPM needed)
 # ---------------------------------------------------------------------------
 
-def zoeppritz_pp(vp1, vs1, rho1, vp2, vs2, rho2, angle_deg, exact=False):
+def zoeppritz_pp(vp1, vs1, rho1, vp2, vs2, rho2, angle_deg, exact=True):
     """Zoeppritz P-P reflection coefficient (real part) at one angle.
 
     Scalar helper for 1-D forward models; layer 1 is the upper medium. Units
-    must be consistent (e.g. m/s and kg/m^3). ``exact=False`` is the legacy
-    expression of the pipeline kernel (``det`` in place of ``d``, see
-    ``docs/zoeppritz-fix.md``); ``exact=True`` is Aki & Richards (1980) eq.
-    5.40. geocrawler name: ``_zoeppritz_pp``.
+    must be consistent (e.g. m/s and kg/m^3). ``exact=True`` (default) is
+    Aki & Richards (1980) eq. 5.40; ``exact=False`` is the legacy expression
+    (``det`` in place of ``d``, see ``docs/zoeppritz-fix.md``).
+    geocrawler name: ``_zoeppritz_pp``.
     """
     theta = np.deg2rad(np.float64(angle_deg)) + 0j
     p = np.sin(theta) / vp1
@@ -859,7 +879,7 @@ def textbook_ava_class_labels(intercept, gradient, depth_maps=None,
     return mute_above_horizon(out, depth_maps)
 
 
-def classify_ig(intercept, gradient, scheme="legacy"):
+def classify_ig(intercept, gradient, scheme="textbook"):
     """Scalar class of Shuey A, B under ``scheme`` ("legacy" or "textbook")."""
     if scheme == "textbook":
         return classify_intercept_gradient_textbook(intercept, gradient)

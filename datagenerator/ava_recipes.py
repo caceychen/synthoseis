@@ -60,7 +60,7 @@ def shuey_fit(angles_deg, reflectivities):
 
 
 def forward_model_recipe_at_depth(recipe, depth, rpm, angles_deg=AVA_V0_CALIBRATION_ANGLES_DEG,
-                                  zoeppritz_form="legacy", class_scheme="legacy"):
+                                  zoeppritz_form="exact", class_scheme="textbook"):
     """Shale-over-recipe-sand 1-D Zoeppritz model at one depth.
 
     Returns a dict with the Shuey intercept / gradient, the resulting class
@@ -247,7 +247,7 @@ CERTIFY_MIN_FRACTION = 0.5
 
 def certify_recipe_closures(rho, vp, vs, closure_id_labels, assignments,
                             angles_deg=AVA_V0_CALIBRATION_ANGLES_DEG,
-                            zoeppritz_form="legacy", class_scheme="legacy",
+                            zoeppritz_form="exact", class_scheme="textbook",
                             min_fraction=CERTIFY_MIN_FRACTION):
     """Check each recipe closure's class on the *final* properties.
 

@@ -15,6 +15,7 @@ import pytest
 import xarray as xr
 
 from datagenerator.ava import (
+    textbook_ava_class_labels,
     AVA_LABEL_ENCODING,
     build_baseline_ava_semantic_labels,
     measure_ava_volumes,
@@ -242,7 +243,8 @@ def test_write_ava_label_volumes_contents(tmp_path):
     depth_samples = s.faults.faulted_depth_maps
     expected = {}
     for tag, data in (("clean", rfc_before), ("final", final_before)):
-        i, g, lab = measure_ava_volumes([7, 15, 24], data, depth_samples)
+        i, g, _ = measure_ava_volumes([7, 15, 24], data, depth_samples)
+        lab = textbook_ava_class_labels(i, g, depth_samples)  # default class_scheme
         expected.update({f"intercept_{tag}": i, f"gradient_{tag}": g, f"ava_measured_{tag}": lab})
     top, _, _, valid = build_baseline_ava_semantic_labels(s.traps.oil_closures, s.traps.gas_closures)
     expected.update(interface_top=top, ava_validity_body=valid)

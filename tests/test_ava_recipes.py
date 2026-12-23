@@ -49,11 +49,13 @@ def test_admitted_recipes_hit_their_class(overrides, scheme, form, unreachable):
 
 
 def test_unreachable_classes_are_reported(rpm):
-    """Regression pin: with default physics and the legacy scheme, Class I has
-    no admitted recipe (legacy I needs a positive gradient), so ava_control
-    must refuse it."""
-    assert unadmitted_ava_classes(rpm, ["I", "II", "III", "IIp", "IV"]) == ["I"]
-    assert unadmitted_ava_classes(rpm, ["III", 5]) == []
+    """Regression pin: defaults (textbook classes, exact Zoeppritz) reach all
+    five classes; the legacy scheme has no Class I recipe (legacy I needs a
+    positive gradient), so ava_control must refuse it there."""
+    every = ["I", "II", "III", "IIp", "IV"]
+    assert unadmitted_ava_classes(rpm, every) == []
+    assert unadmitted_ava_classes(rpm, every, class_scheme="legacy") == ["I"]
+    assert unadmitted_ava_classes(rpm, ["III", 5], class_scheme="legacy") == []
 
 
 def test_recipes_need_an_rpm_with_apply_gassman():
@@ -135,7 +137,8 @@ def _config(tmp_path, **overrides):
     "overrides, match",
     [
         (dict(ava_control={"enabled": True}), "class_distribution"),
-        (dict(ava_control={"enabled": True, "class_distribution": {"I": 1}}), r"\['I'\]"),
+        (dict(ava_control={"enabled": True, "class_scheme": "legacy", "class_distribution": {"I": 1}}),
+         r"\['I'\]"),
         (dict(ava_control={"enabled": True, "fluid_policy": "x", "class_distribution": {"III": 1}}),
          "fluid_policy"),
         (dict(project="example", ava_control={"enabled": True, "class_distribution": {"III": 1}}),
@@ -210,7 +213,7 @@ def test_exact_zoeppritz_matches_bruges_and_legacy_is_unchanged():
     ref = float(np.real(zoeppritz_rpp(*upper, *lower, 30.0)))
     assert zoeppritz_pp(*upper, *lower, 30.0, exact=True) == pytest.approx(ref, rel=1e-9)
     # documented legacy value (docs/zoeppritz-fix.md): about half the textbook one
-    assert zoeppritz_pp(*upper, *lower, 30.0) == pytest.approx(0.01660, abs=5e-5)
+    assert zoeppritz_pp(*upper, *lower, 30.0, exact=False) == pytest.approx(0.01660, abs=5e-5)
 
     col = lambda i: np.array([[[upper[i], lower[i]]]], np.float32)
     out = np.zeros((1, 1, 1, 1), np.float32)
@@ -347,3 +350,20 @@ def test_bubble_point_caps_dissolved_gor():
     capped = RPMPhysical(SimpleNamespace(physical_rpm={"oil_gor": 250.0, "oil_bubble_point": True}))
     assert bw_max_gor(13.0, 13.0, 32.0, 0.6) < 250.0  # shallow: below the bubble point
     assert capped.calc_oil_sand_rho(z)[0] > base.calc_oil_sand_rho(z)[0]  # less dissolved gas
+
+
+def test_class_is_redrawn_when_no_recipe_fits_the_depth():
+    from numpy.random import default_rng
+
+    from datagenerator.ava import build_ava_semantic_labels
+
+    gas = np.zeros((4, 4, 6), np.uint8)
+    gas[1:3, 1:3, 2:4] = 1
+    control = {"enabled": True, "recipe_applied": True,
+               "class_distribution": {"III": 0.5, "IV": 0.5}, "depth_overrides": []}
+    for seed in range(5):
+        out = build_ava_semantic_labels(
+            np.zeros_like(gas), gas, ava_control=control, rng=default_rng(seed),
+            recipes=AVA_V0_RECIPES, recipe_check=lambda r, z: r.target_class == "III",
+        )
+        assert [r.target_class for r in out[5].values()] == ["III"] and out[2].max() == 4

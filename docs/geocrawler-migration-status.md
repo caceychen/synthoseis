@@ -17,7 +17,7 @@ with none of the GeoCrawler changes.
 | Traps | 4-way, faulted, onlap closures; random oil/gas/brine fill |
 | Rock physics | `example`, `tagilsk` depth trends; **`physical`** (Athy, soft or stiff sand, Batzle-Wang, Gassmann; options: mudrock shale Vs, column effective pressure, oil bubble point; public, defaults = Rust model) |
 | AVA | Measured labels + Shuey A/B (`ava_labels`); **target control** (`ava_control`): legacy or textbook classes, fluid-consistent recipes, certified and observed targets; all five classes with the textbook scheme |
-| Zoeppritz | Legacy (default) or exact (`zoeppritz_form`) |
+| Zoeppritz | Textbook (default) or legacy (`zoeppritz_form`); default seismic output changed, see `docs/zoeppritz-fix.md` |
 | Seismic | Zoeppritz angle stacks, noise, bandpass, augmentation, angle gathers |
 | Entry points | `main.py -c config`, `main.py --recipe recipe.yaml`, wedge model (`datagenerator/wedge.py`) |
 | Outputs | Zarr volumes with seed/config provenance |

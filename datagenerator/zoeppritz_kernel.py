@@ -44,7 +44,7 @@ import numpy as np
 
 @numba.njit(fastmath=False, cache=True, boundscheck=False, inline="always")
 def _zoep_pp_complex(
-    _vp1, _vs1, _rho1, _vp2, _vs2, _rho2, theta_c, exact=False
+    _vp1, _vs1, _rho1, _vp2, _vs2, _rho2, theta_c, exact=True
 ):
     """Slow complex-arithmetic PP reflectivity for post-critical angles.
 
@@ -94,14 +94,15 @@ def zoeppritz_all_angles(
     rho2: np.ndarray,
     angles_rad: np.ndarray,
     out: np.ndarray,
-    exact: bool = False,
+    exact: bool = True,
 ) -> None:
     """Fill ``out[a, i, j, k]`` with PP reflectivity for all angles.
 
-    ``exact=False`` (default) keeps the legacy expression, which has the
-    denominator ``det`` where Aki & Richards (1980) eq. 5.40 has
-    ``d = 2 (rho2 vs2^2 - rho1 vs1^2)`` (see ``docs/zoeppritz-fix.md``);
-    ``exact=True`` uses the textbook ``d`` (equals bruges ``zoeppritz_rpp``).
+    ``exact=True`` (default) is Aki & Richards (1980) eq. 5.40 (equals bruges
+    ``zoeppritz_rpp``). ``exact=False`` reproduces the legacy expression,
+    which has the denominator ``det`` where the textbook has
+    ``d = 2 (rho2 vs2^2 - rho1 vs1^2)``; it is kept for the legacy reference
+    fixtures (see ``docs/zoeppritz-fix.md``).
 
     Parameters
     ----------
@@ -202,7 +203,7 @@ def compute_rfc_volumes(
     rho: np.ndarray,
     angles_deg,
     out: np.ndarray,
-    exact: bool = False,
+    exact: bool = True,
 ) -> None:
     """Fill ``out`` with per-angle PP reflectivity (``exact``: textbook form,
     see ``zoeppritz_all_angles``).

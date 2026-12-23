@@ -57,7 +57,7 @@ schema is enforced by `api.config.SimulationConfig` (Pydantic v2).
 | `ava_labels` | `bool` | `false` | Also write measured AVA class labels, Shuey intercept/gradient and closure AVA semantics to `<run>/ava/` (see below). Extra outputs only; all other volumes are unchanged. |
 | `ava_control` | `object` | off | Opt-in AVA target control: each oil/gas closure draws a target class and a recipe that sets its rock properties (see below). Needs `"project": "physical"`. |
 | `physical_rpm` | `object` | `{}` | Overrides of the `physical` rock-physics model parameters (see below). |
-| `zoeppritz_form` | `string` | `"legacy"` | `"exact"` uses the textbook Aki & Richards PP coefficient in the seismic kernel; `"legacy"` keeps the historical expression (`docs/zoeppritz-fix.md`). Changes all stacks when `"exact"`. |
+| `zoeppritz_form` | `string` | `"exact"` | Textbook Aki & Richards PP coefficient in the seismic kernel. `"legacy"` restores the historical expression with the `det` typo, to reproduce runs made before this fix (`docs/zoeppritz-fix.md`). |
 
 ### `fault_count_from_config`
 
@@ -124,11 +124,11 @@ used are logged under `ava_recipes`. Random draws come from a reserved seed
 stream, so runs without `ava_control` are unchanged.
 
 `ava_control.class_scheme` picks the class definitions used for recipe
-admission, the per-closure checks and the measured labels: `"legacy"`
-(default; GeoCrawler's near/far rules applied to Shuey A/B) or `"textbook"`
-(Rutherford & Williams 1989 with IIp and IV: II |A| ≤ 0.02 and B < 0;
+admission, the per-closure checks and the measured labels: `"textbook"`
+(default; Rutherford & Williams 1989 with IIp and IV: II |A| ≤ 0.02 and B < 0;
 I A > 0.02, B < 0 without polarity reversal by 30°; IIp with reversal;
-III A < -0.02, B < 0; IV A < -0.02, B ≥ 0).
+III A < -0.02, B < 0; IV A < -0.02, B ≥ 0) or `"legacy"` (GeoCrawler's
+near/far rules, as before this change).
 
 `ava_control.fluid_policy`: `"match"` (default) only uses recipes whose fluid
 is the closure's (oil or gas), so fluid labels stay true; `"relabel"` allows

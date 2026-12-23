@@ -406,7 +406,7 @@ def test_normalise_class_distribution_rejects_bad_input(bad):
 
 def test_normalise_ava_control_config_defaults_and_overrides():
     assert normalise_ava_control_config(None) == {
-        "enabled": False, "recipe_applied": False, "class_scheme": "legacy", "fluid_policy": "match",
+        "enabled": False, "recipe_applied": False, "class_scheme": "textbook", "fluid_policy": "match",
         "class_distribution": {}, "depth_overrides": [],
     }
     with pytest.raises(ValueError, match="class_scheme"):

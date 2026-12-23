@@ -222,7 +222,9 @@ class SeismicVolume(Geomodel):
         return normalised_cumsum
 
     def apply_augmentations(self, data, name="cumsum"):
-        seabed = self.faults.faulted_depth_maps[..., 0] / self.cfg.digi
+        # faulted_depth_maps is already in samples (tz_stretch wants samples);
+        # runs before this fix divided by digi again (seabed 4x too shallow).
+        seabed = self.faults.faulted_depth_maps[..., 0]
         augmented_data, augmented_labels = self.augment_data_and_labels(data, seabed)
         for i, ang in enumerate(self.cfg.incident_angles):
             data = augmented_data[i, ...]
@@ -311,7 +313,7 @@ class SeismicVolume(Geomodel):
         )
         from datagenerator.output_writer import write_ava_volumes
 
-        scheme = (getattr(self.cfg, "ava_control", None) or {}).get("class_scheme", "legacy")
+        scheme = (getattr(self.cfg, "ava_control", None) or {}).get("class_scheme", "textbook")
         user = [float(a) for a in self.cfg.incident_angles]
         idx = [i for i, a in enumerate(self.angles) if float(a) in user]
         angles = [int(self.angles[i]) if float(self.angles[i]).is_integer() else float(self.angles[i])
@@ -501,7 +503,7 @@ class SeismicVolume(Geomodel):
         out = np.zeros((n_ang, il, xl, z - 1), dtype=np.float32)
         _numba_compute_rfc(
             _vp, _vs, _rho, self.angles, out,
-            exact=getattr(self.cfg, "zoeppritz_form", "legacy") == "exact",
+            exact=getattr(self.cfg, "zoeppritz_form", "exact") == "exact",
         )
         del _rho, _vp, _vs
 
@@ -1243,8 +1245,8 @@ class SeismicVolume(Geomodel):
         )
 
         fwd = {
-            "zoeppritz_form": getattr(self.cfg, "zoeppritz_form", "legacy"),
-            "class_scheme": self.cfg.ava_control.get("class_scheme", "legacy"),
+            "zoeppritz_form": getattr(self.cfg, "zoeppritz_form", "exact"),
+            "class_scheme": self.cfg.ava_control.get("class_scheme", "textbook"),
         }
         # The library holds recipes for several rock-physics set-ups; keep the
         # ones admitted on this run's RPM (now with its real water depth).
@@ -1335,8 +1337,8 @@ class SeismicVolume(Geomodel):
         t = self.ava_targets
         result = certify_recipe_closures(
             props.rho, props.vp, props.vs, t["closure_id"], t["assignments"],
-            zoeppritz_form=getattr(self.cfg, "zoeppritz_form", "legacy"),
-            class_scheme=self.cfg.ava_control.get("class_scheme", "legacy"),
+            zoeppritz_form=getattr(self.cfg, "zoeppritz_form", "exact"),
+            class_scheme=self.cfg.ava_control.get("class_scheme", "textbook"),
         )
         bad = [cid for cid, (_, ok) in result.items() if not ok]
         certified = np.array(t["ava_target_body"], copy=True)

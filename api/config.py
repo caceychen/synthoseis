@@ -78,7 +78,7 @@ class SimulationConfig(BaseModel):
     ava_labels: bool = False
     #: Opt-in AVA target control and "physical" RPM overrides; validated in
     #: depth by datagenerator.Parameters. Omitted from the run config when unset.
-    zoeppritz_form: Literal["legacy", "exact"] = "legacy"
+    zoeppritz_form: Literal["legacy", "exact"] = "exact"
     ava_control: dict | None = None
     physical_rpm: dict | None = None
 

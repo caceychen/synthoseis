@@ -1,5 +1,10 @@
 # Zoeppritz PP: textbook form by default (`det` → `d`)
 
+> **Update (Python, branch `feat/public-rpm-ava-recipes`):** the Python
+> pipeline now also uses the textbook form by default. See
+> [Python fix](#python-fix) at the end. The sections below describe the
+> original Rust fix.
+
 ## The bug
 
 Legacy `datagenerator/zoeppritz_kernel.py` (and `tests/_zoeppritz_reference.py`,
@@ -177,3 +182,42 @@ matrix.
 - the error vs the matrix solution over the reference fixture;
 - the size of the change per angle and the GPU gap;
 - the 30° inline sections and their difference.
+
+
+## Python fix
+
+The Python kernel (`datagenerator/zoeppritz_kernel.py`) and the scalar helper
+(`datagenerator.ava.zoeppritz_pp`) take `exact` (default `True`, textbook `d`).
+The pipeline reads the config key `zoeppritz_form`: `"exact"` (default) or
+`"legacy"` (the `det` expression, i.e. all Python runs before this change).
+
+**Legacy references stay valid.** `tests/fixtures/generate_angle_stack_e2e.py`
+is pinned to `zoeppritz_form: "legacy"`, and the legacy parity tests
+(`tests/test_zoeppritz_numba_parity.py`) call the kernel with `exact=False`.
+The stored fixtures are unchanged, so the Rust tests that replay them are
+unaffected.
+
+**New reference.** `tests/fixtures/angle_stack_e2e_exact.json` (written by
+`tests/fixtures/generate_zoeppritz_exact_reference.py`) pins the exact
+reflectivity of the two stored legacy models. `tests/test_zoeppritz_exact_reference.py`
+checks, per angle and model:
+
+| Angle | Legacy hash unchanged | Exact vs bruges | Exact − legacy | Recorded in legacy fixture |
+|---|---|---|---|---|
+| 0° | yes | 0 | 0.0000 | 0.0000 |
+| 7° | yes | ≤ 2e-16 | 0.0051 | 0.0051 |
+| 15° | yes | ≤ 4e-16 | 0.0230 | 0.0230 |
+| 24° | yes | ≤ 2e-34 | 0.0564 | 0.0564 |
+| 45° | yes | ≤ 3e-14 | 0.1640 | 0.1640 |
+
+(Same values for seeds 25 and 3.) The correction equals the independent
+textbook implementation, and its size equals the difference recorded when
+the legacy fixture was made, so the fixed Python and the Rust default compute
+the same reflectivity.
+
+**Effect on a default run** (50×50×500, seed 21, vs `feat/merge-geocrawler-all`):
+every seismic volume (RFC and cumsum angle stacks, normalised, full stacks,
+augmented) changes; geology, depth maps, closures and trap / reservoir / seal
+labels are byte-identical. With `"zoeppritz_form": "legacy"` the seismic
+volumes are byte-identical to before (only the augmented volumes differ, from
+the separate augmentation seabed fix).

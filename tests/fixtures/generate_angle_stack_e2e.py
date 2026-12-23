@@ -105,6 +105,9 @@ def run_legacy(seed: int, size: int, min_vox: int):
         cleanup_intermediates=True,
         closure_types=["simple"],
         min_closure_voxels_simple=min_vox,
+        # This fixture pins the LEGACY Python output (the det-typo Zoeppritz);
+        # the default is now "exact", see docs/zoeppritz-fix.md.
+        zoeppritz_form="legacy",
     )
     cfg_path = tmp / "cfg.json"
     cfg_path.write_text(json.dumps(cfg))

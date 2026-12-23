@@ -19,17 +19,19 @@ used. Usage of every option: `ava_control`, `physical_rpm` and
 | Rust reference fixture for Python/Rust parity | `rust/synthoseis-rpm/src/tests_physical.rs` (ignored test), `tests/fixtures/physical_rpm_reference.json` |
 | Tests | `tests/test_rpm_physical.py`, `tests/test_ava_recipes.py` |
 
-## Options (all opt-in; defaults unchanged)
+## Options
 
-| Option | Effect |
-|---|---|
-| `zoeppritz_form: "exact"` | Textbook Aki & Richards PP coefficient (legacy `det` typo otherwise) |
-| `ava_control.class_scheme: "textbook"` | Rutherford-Williams classes (+ IIp, IV) for admission, checks and measured labels |
-| `ava_control.fluid_policy: "relabel"` | Recipes may change the closure fluid (default `"match"` keeps it) |
-| `physical_rpm.sand_frame: "stiff"` | Stiff-sand frame (modified upper Hashin-Shtrikman) |
-| `physical_rpm.shale_vs: "mudrock"` | Shale Vs from the Castagna (1985) mudrock line |
-| `physical_rpm.pressure: "column"` | Effective pressure from the run's real layered overburden |
-| `physical_rpm.oil_bubble_point: true` | Dissolved GOR capped at the Batzle-Wang maximum for local P, T |
+| Option | Default | Effect |
+|---|---|---|
+| `zoeppritz_form` | **`"exact"`** | Textbook Aki & Richards PP coefficient; `"legacy"` restores the pre-fix `det` typo (all earlier runs) |
+| `ava_control.class_scheme` | **`"textbook"`** | Rutherford-Williams classes (+ IIp, IV); `"legacy"` = GeoCrawler near/far rules |
+| `ava_control.fluid_policy` | `"match"` | Recipes keep the closure fluid; `"relabel"` lets them change it |
+| `physical_rpm.sand_frame` | `"soft"` | `"stiff"`: stiff-sand frame (modified upper Hashin-Shtrikman) |
+| `physical_rpm.shale_vs` | `"frame"` | `"mudrock"`: shale Vs from the Castagna (1985) mudrock line |
+| `physical_rpm.pressure` | `"lithology"` | `"column"`: effective pressure from the real layered overburden |
+| `physical_rpm.oil_bubble_point` | `false` | `true`: dissolved GOR capped at the Batzle-Wang maximum |
+
+The `physical_rpm` defaults equal the Rust model.
 
 Always on in the new paths (`physical` RPM / `ava_control`):
 
@@ -55,18 +57,17 @@ Truth volumes written to `<run>/ava/` with `ava_control`:
 ## Calibration result
 
 Classes with an admitted recipe (`fluid_policy` match and relabel give the
-same coverage):
+same coverage). **Defaults (default physics, textbook, exact) reach all five
+classes.**
 
 | Set-up | Scheme | Zoeppritz | Reachable | Not reachable |
 |---|---|---|---|---|
+| default | **textbook** | **exact (default)** | **I, II, III, IIp, IV** | – |
 | default | legacy | either | II, III, IIp, IV | I |
-| default | **textbook** | either | **I, II, III, IIp, IV** | – |
 | stiff + mudrock | legacy | either | II, III, IIp, IV | I |
 | stiff + mudrock | textbook | exact | I, II, III, IIp | IV |
-| stiff + mudrock | textbook | legacy | II, III, IIp | I, IV |
 
-**Recommended set-up:** default physics, `class_scheme: "textbook"`,
-`zoeppritz_form: "exact"`; all five classes, fluid labels stay true.
+The library is calibrated with the exact Zoeppritz (the default).
 
 Robustness (CSV: pooled / worst-depth / whole-window hit rate of jittered
 copies across each mechanism's depth window). Weak spots: III on
@@ -83,37 +84,48 @@ under mudrock shale has A ≈ +0.26, B ≈ −1.7 and reverses polarity before
 ## Verification
 
 - Python port equals the Rust kernel to < 1e-9 relative on 144 reference points.
-- `exact` Zoeppritz equals bruges `zoeppritz_rpp`; the legacy path is unchanged.
-- Default runs are unchanged: a seeded 50×50×500 run is byte-identical to
-  `feat/merge-geocrawler-all` in all 35 output arrays.
-- End-to-end runs with the options on (see the test suite, `-m slow`).
+- Exact Zoeppritz equals bruges; the legacy path still reproduces the stored
+  legacy hashes; the size of the change equals the value recorded in the
+  legacy fixture (`docs/zoeppritz-fix.md`, "Python fix").
+- With `zoeppritz_form: "legacy"`, a seeded 50×50×500 run is byte-identical to
+  `feat/merge-geocrawler-all` except the augmented volumes (seabed fix).
+- End-to-end runs with recipes, and the whole slow suite, pass.
 - Rust: `zoeppritz_fix::legacy_zoeppritz_reproduces_master_33a3a93` fails on
   the unmodified base too (golden hash; `rust/Cargo.lock` not committed).
 
+## Changes to default outputs (for release notes)
+
+1. **Seismic volumes** use the textbook Zoeppritz (`zoeppritz_form: "exact"`).
+   Near angles change little (max 0.005 in reflectivity at 7°), far angles
+   more (0.056 at 24°, 0.164 at 45°). Geology, closures and labels unchanged.
+2. **Augmented volumes** (`*_normalized_augmented`, `hc_closures_augmented`):
+   the seabed passed to the time-stretch augmentation was divided by `digi`
+   twice (4× too shallow); fixed.
+3. **`ava_labels` outputs**: textbook classes by default; only the user
+   `incident_angles` define near/far (not the 0°/45° QC angles); the label
+   mute uses the depth maps in samples (was divided by `digi` again).
+
+To reproduce earlier runs: `"zoeppritz_form": "legacy"` and
+`"ava_control": {"class_scheme": "legacy"}`; the augmentation fix has no
+switch.
+
 ## Decisions and limits to know
 
-1. **Defaults never change.** Legacy Python output is the parity oracle of
-   the Rust engine, so every fix is opt-in or limited to the new paths.
-2. **Changed on existing opt-in outputs (`ava_labels`)**, as bug fixes:
-   measured labels now use only the user `incident_angles` (the 0°/45° QC
-   angles no longer redefine near/far), and the label mute no longer divides
-   the (sample-unit) depth maps by `digi` a second time.
-3. **`fluid_policy: "match"` is the default** for `ava_control`, so recipes
+1. **Defaults now follow the physics** (exact Zoeppritz, textbook classes).
+   The stored legacy fixtures stay valid (their generator is pinned to
+   `"legacy"`), so the Rust parity tests are unaffected.
+2. **`fluid_policy: "match"` is the default** for `ava_control`, so recipes
    never contradict the fluid labels; three hydrocarbon mechanisms were added
    for classes II and I (`dim_gas`, `dim_oil`, `hard_oil`).
-4. **Library is generated** by the calibration script; it may hold several
-   recipes per mechanism (one per set-up and scheme).
-5. Low-saturation recipes remain (e.g. IIp gas Sg 0.10): physically fizz gas,
+3. **The library is generated** by the calibration script and may hold
+   several recipes per mechanism (one per set-up and scheme).
+4. Low-saturation recipes remain (e.g. IIp gas Sg 0.10): physically fizz gas,
    flagged by `ava_fizz_gas`. Free gas below the bubble point is not modelled.
-6. Not ported: AvaEda calibration, GeoCrawler basin RPMs/configs.
+5. Not ported: AvaEda calibration, GeoCrawler basin RPMs/configs.
 
 ## Remaining suggestions
 
-1. **Default flip** (policy): make `zoeppritz_form: "exact"` and
-   `class_scheme: "textbook"` the defaults once the Rust engine no longer
-   needs the legacy Python output as its oracle.
-2. Pre-existing, outside the AVA path: `Seismic.apply_augmentations` divides
-   the (sample-unit) seabed map by `digi` again; fixing it changes the default
-   augmented volumes.
-3. Optional study: a wedge (thickness × wavelet) sweep per recipe to map where
-   `ava_target_observed` drops (Widess 1973).
+1. Optional study: a wedge (thickness × wavelet) sweep per recipe to map
+   where `ava_target_observed` drops (Widess 1973).
+2. Fix the Rust golden `legacy_zoeppritz_reproduces_master_33a3a93` (commit a
+   `Cargo.lock` or re-pin the hash) — unrelated to this branch.
