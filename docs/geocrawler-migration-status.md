@@ -15,8 +15,8 @@ with none of the GeoCrawler changes.
 |---|---|
 | Geology | Horizons, onlaps, fans, salt, faults (5 styles; `fault_count_from_config`), lithology, age |
 | Traps | 4-way, faulted, onlap closures; random oil/gas/brine fill |
-| Rock physics | `example`, `tagilsk` depth trends; **`physical`** (Athy, soft or stiff sand, Batzle-Wang, Gassmann, optional mudrock shale Vs; public, defaults = Rust model) |
-| AVA | Measured labels + Shuey A/B (`ava_labels`); **target control** (`ava_control`) with legacy or textbook classes and certified targets; class coverage per set-up in the AVA doc |
+| Rock physics | `example`, `tagilsk` depth trends; **`physical`** (Athy, soft or stiff sand, Batzle-Wang, Gassmann; options: mudrock shale Vs, column effective pressure, oil bubble point; public, defaults = Rust model) |
+| AVA | Measured labels + Shuey A/B (`ava_labels`); **target control** (`ava_control`): legacy or textbook classes, fluid-consistent recipes, certified and observed targets; all five classes with the textbook scheme |
 | Zoeppritz | Legacy (default) or exact (`zoeppritz_form`) |
 | Seismic | Zoeppritz angle stacks, noise, bandpass, augmentation, angle gathers |
 | Entry points | `main.py -c config`, `main.py --recipe recipe.yaml`, wedge model (`datagenerator/wedge.py`) |
@@ -50,7 +50,7 @@ physical rock physics, multi-worker, MDIO output) via
 | AvaEda pre-calibration (`avaeda_fwd_model.py`) | Depends on basin RPMs; `main.py` uses fixed RPM factors |
 | `array_store`, `builder`, `scenario`, `filelock` | GeoCrawler-internal infrastructure |
 | Panel `app/` | Replaced by the React dashboard |
-| Some AVA classes on some set-ups | e.g. I with default physics; see the coverage table in the AVA doc |
+| Some AVA classes on some set-ups | e.g. I with the legacy scheme; see the coverage table in the AVA doc |
 | Any GeoCrawler change in the Rust engine | Not started |
 
 ## How to test

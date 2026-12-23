@@ -99,13 +99,27 @@ class SeismicVolume(Geomodel):
 
         """
         rpm = select_rpm(self.cfg)
-        if hasattr(rpm, "set_water_depth") and not rpm.water_depth_from_config:
-            # Pore pressure needs the water column: the run's mean seabed, in
-            # metres (faulted_depth_maps is in samples).
-            seabed = np.asarray(self.faults.faulted_depth_maps[..., 0], dtype=np.float64)
-            if np.any(np.isfinite(seabed)):
-                rpm.set_water_depth(float(np.nanmean(seabed)) * self.cfg.digi)
+        if hasattr(rpm, "set_column_fields"):
+            self._set_rpm_column_fields(rpm)
         self.build_property_models_randomised_depth(rpm, mixing_method=mixing_method)
+
+    def _set_rpm_column_fields(self, rpm):
+        """Water depth per column (and, with ``pressure: column``, effective
+        pressure per voxel from the real overburden) for the physical RPM."""
+        from rockphysics.rpm_physical import column_effective_pressure
+
+        # faulted_depth_maps is in samples; the RPM needs metres
+        seabed = np.asarray(self.faults.faulted_depth_maps[..., 0], dtype=np.float64) * self.cfg.digi
+        water_map = None
+        if not rpm.water_depth_from_config and np.any(np.isfinite(seabed)):
+            rpm.set_water_depth(float(np.nanmean(seabed)))  # 1-D checks / fallback
+            water_map = np.where(np.isfinite(seabed), seabed, np.nanmean(seabed))
+        peff = None
+        if rpm.params.pressure == "column":
+            peff = column_effective_pressure(
+                self.cfg.model_store["faulted_depth"][:], self.faults.faulted_net_to_gross[:], rpm.params
+            )
+        rpm.set_column_fields(water_map, peff)
 
     def bandlimit_volumes_wavelets(self, n_wavelets=10):
         # Pre-prepared n, m, f filter_specs from npy file
@@ -282,11 +296,12 @@ class SeismicVolume(Geomodel):
         (the normalised cumsum volumes, final path) and the oil/gas closure
         volumes; draws no random numbers and modifies nothing.
 
-        Near/far for the class labels are the first/last of ``self.angles``
-        (so the 0 and 45 degree QC angles when ``model_qc_volumes`` is on, as
-        in geocrawler); the angles are recorded in the attrs. Labels are muted
-        above horizon 1 minus 5 samples, with the depth maps converted from ms
-        to samples (geocrawler passed ms directly).
+        Labels use the user ``incident_angles`` only (near/far = first/last
+        of them); the 0 and 45 degree QC angles added by ``model_qc_volumes``
+        no longer redefine the classes. Labels are muted above horizon 1
+        minus 5 samples (``faulted_depth_maps`` is already in samples).
+        With ``ava_control``, the recipe targets, their certified and
+        observed versions, the recipe fluid and fizz-gas labels are added.
         """
         from datagenerator.ava import (
             AVA_LABEL_ENCODING,
@@ -294,12 +309,14 @@ class SeismicVolume(Geomodel):
             measure_ava_volumes,
             textbook_ava_class_labels,
         )
-
-        scheme = (getattr(self.cfg, "ava_control", None) or {}).get("class_scheme", "legacy")
         from datagenerator.output_writer import write_ava_volumes
 
-        angles = [int(a) if float(a).is_integer() else float(a) for a in self.angles]
-        depth_samples = np.asarray(self.faults.faulted_depth_maps, dtype=np.float64) / self.cfg.digi
+        scheme = (getattr(self.cfg, "ava_control", None) or {}).get("class_scheme", "legacy")
+        user = [float(a) for a in self.cfg.incident_angles]
+        idx = [i for i, a in enumerate(self.angles) if float(a) in user]
+        angles = [int(self.angles[i]) if float(self.angles[i]).is_integer() else float(self.angles[i])
+                  for i in idx]
+        depth_samples = np.asarray(self.faults.faulted_depth_maps, dtype=np.float64)
         common = {
             "angles_deg": angles,
             "near_angle_deg": angles[0],
@@ -316,9 +333,10 @@ class SeismicVolume(Geomodel):
             "mute": "zero above depth horizon 1 minus 5 samples",
         }
         volumes = {}
+        measured = {}
         for tag, source, data in (
-            ("clean", "rfc_raw (noise-free reflectivity)", self.rfc_raw[:]),
-            ("final", "normalised cumsum (noise added, band-limited)", final_data),
+            ("clean", "rfc_raw (noise-free reflectivity)", self.rfc_raw[:][idx]),
+            ("final", "normalised cumsum (noise added, band-limited)", np.asarray(final_data)[idx]),
         ):
             intercept, gradient, labels = measure_ava_volumes(angles, data, depth_samples)
             if scheme == "textbook":
@@ -335,6 +353,7 @@ class SeismicVolume(Geomodel):
                 labels, "label",
                 {"source": source, "description": f"measured AVA class ({tag} path)", **label_attrs},
             )
+            measured[tag] = labels
 
         interface_top, _, _, validity_body = build_baseline_ava_semantic_labels(
             self.traps.oil_closures[:], self.traps.gas_closures[:]
@@ -375,6 +394,24 @@ class SeismicVolume(Geomodel):
                 {**target_attrs, "description": "ava_target_body where the final properties "
                  "show the target class at the closure top (>= half of its columns); "
                  "use this as training truth"},
+            )
+            observed = self._observed_targets(targets, measured["final"])
+            volumes["ava_target_observed"] = (
+                observed, "label",
+                {**target_attrs, "description": "ava_target_certified where the final stacks "
+                 "(noise, band limit, tuning) show the target class at the closure top "
+                 "(>= half of its top-interface samples): observable-event truth"},
+            )
+            volumes["ava_recipe_fluid"] = (
+                targets["recipe_fluid"], "label",
+                {"encoding": {"0": "none", "1": "brine", "2": "oil", "3": "gas"},
+                 "description": "pore fluid of the applied recipe: the fluid truth inside recipe "
+                                "closures (differs from closures/ only with fluid_policy relabel)"},
+            )
+            volumes["ava_fizz_gas"] = (
+                targets["fizz_gas"], "label",
+                {"description": "1 where a gas recipe has gas saturation below "
+                                "datagenerator.ava.FIZZ_GAS_MAX_SATURATION (low-saturation gas)"},
             )
             volumes["ava_closure_id"] = (
                 targets["closure_id"], "label",
@@ -1130,7 +1167,9 @@ class SeismicVolume(Geomodel):
 
         # AVA target control (opt-in): recipe closures get recipe rock properties
         if ava_recipes_on:
-            self.apply_ava_recipes(rpm, mixed_properties, depth, net_to_gross, mixing_method)
+            self.apply_ava_recipes(
+                rpm, mixed_properties, depth, net_to_gross, mixing_method, age=integer_faulted_age
+            )
 
         # overwrite rho, vp, vs for salt if required
         if self.cfg.include_salt:
@@ -1187,7 +1226,7 @@ class SeismicVolume(Geomodel):
         if self.cfg.model_qc_volumes:
             self.write_property_volumes_to_disk()
 
-    def apply_ava_recipes(self, rpm, props, depth, net_to_gross, mixing_method="inv_vel"):
+    def apply_ava_recipes(self, rpm, props, depth, net_to_gross, mixing_method="inv_vel", age=None):
         """Assign an AVA target class and recipe to each oil/gas closure and
         override its rock properties (opt-in ``ava_control.enabled``).
 
@@ -1196,10 +1235,10 @@ class SeismicVolume(Geomodel):
         are unchanged. Stores the target / mechanism / closure-id volumes on
         ``self.ava_targets`` for ``write_ava_label_volumes``.
         """
-        from datagenerator.ava import (
+        from datagenerator.ava import build_ava_semantic_labels
+        from datagenerator.ava_recipes import (
             admitted_recipes,
             apply_v0_recipes_to_cube,
-            build_ava_semantic_labels,
             recipe_is_admitted,
         )
 
@@ -1238,9 +1277,20 @@ class SeismicVolume(Geomodel):
         shale.rho, shale.vp, shale.vs = props.rho_ff, props.vp_ff, props.vs_ff
         counts = apply_v0_recipes_to_cube(
             props, closure_ids, assignments, rpm, depth, net_to_gross, shale,
-            mixing_method=mixing_method,
+            mixing_method=mixing_method, age=age,
         )
+        from datagenerator.ava import AVA_FLUID_CODES, FIZZ_GAS_MAX_SATURATION
+
+        recipe_fluid = np.zeros(closure_ids.shape, np.uint8)
+        fizz = np.zeros(closure_ids.shape, np.uint8)
+        for cid, r in assignments.items():
+            body = closure_ids == cid
+            recipe_fluid[body] = AVA_FLUID_CODES[r.fluid_type]
+            if r.fluid_type == "gas" and r.gas_saturation < FIZZ_GAS_MAX_SATURATION:
+                fizz[body] = 1
         self.ava_targets = {
+            "recipe_fluid": recipe_fluid,
+            "fizz_gas": fizz,
             "ava_target_body": target_body,
             "ava_target_interface": target_interface,
             "ava_validity_body": validity_body,
@@ -1260,10 +1310,27 @@ class SeismicVolume(Geomodel):
         )
         return counts
 
+    @staticmethod
+    def _observed_targets(targets, measured_final):
+        """Certified targets kept where the final measured labels at the
+        closure's top interface agree with the target (majority)."""
+        certified = targets["ava_target_certified"]
+        ids = targets["closure_id"]
+        out = np.array(certified, copy=True)
+        nt = measured_final.shape[-1]
+        for cid in np.unique(ids[certified > 0]):
+            body = ids == cid
+            top = np.logical_and(body[..., 1:], ~body[..., :-1])[..., :nt]
+            target = certified[body].max()
+            samples = measured_final[..., : top.shape[-1]][top]
+            if samples.size == 0 or np.mean(samples == target) < 0.5:
+                out[body] = 0
+        return out
+
     def certify_ava_recipes(self, props):
         """Re-check every recipe closure on the final properties and keep a
         target only where the rendered class matches (``ava_target_certified``)."""
-        from datagenerator.ava import certify_recipe_closures
+        from datagenerator.ava_recipes import certify_recipe_closures
 
         t = self.ava_targets
         result = certify_recipe_closures(
@@ -1323,7 +1390,8 @@ class SeismicVolume(Geomodel):
         z_rho = depth[i, j, k_rho]
         z_vp = depth[i, j, k_vp]
         z_vs = depth[i, j, k_vs]
-        shales = rpm.calc_shale_properties(z_rho, z_vp, z_vs)
+        with _voxel_context(rpm, i, j, k_rho):
+            shales = rpm.calc_shale_properties(z_rho, z_vp, z_vs)
 
         # Do not use net to gross here.
         # Since every voxel will have some shale in, apply the net to gross
@@ -1388,12 +1456,13 @@ class SeismicVolume(Geomodel):
         z_rho = depth[i, j, k_rho]
         z_vp = depth[i, j, k_vp]
         z_vs = depth[i, j, k_vs]
-        if fluid == "brine":
-            sands = rpm.calc_brine_sand_properties(z_rho, z_vp, z_vs)
-        elif fluid == "oil":
-            sands = rpm.calc_oil_sand_properties(z_rho, z_vp, z_vs)
-        elif fluid == "gas":
-            sands = rpm.calc_gas_sand_properties(z_rho, z_vp, z_vs)
+        with _voxel_context(rpm, i, j, k_rho):
+            if fluid == "brine":
+                sands = rpm.calc_brine_sand_properties(z_rho, z_vp, z_vs)
+            elif fluid == "oil":
+                sands = rpm.calc_oil_sand_properties(z_rho, z_vp, z_vs)
+            elif fluid == "gas":
+                sands = rpm.calc_gas_sand_properties(z_rho, z_vp, z_vs)
 
         shales = RockProperties(
             rho=props.rho[i, j, k], vp=props.vp[i, j, k], vs=props.vs[i, j, k]
@@ -1596,6 +1665,15 @@ class SeismicVolume(Geomodel):
         t = getattr(self, "_gather_thread", None)
         if t is not None:
             t.join(timeout=300)
+
+
+def _voxel_context(rpm, i, j, k):
+    """``rpm.voxel_context(i, j, k)`` when the RPM has one, else a no-op."""
+    import contextlib
+
+    if hasattr(rpm, "voxel_context"):
+        return rpm.voxel_context(np.asarray(i), np.asarray(j), np.asarray(k))
+    return contextlib.nullcontext()
 
 
 class ElasticProperties3D:

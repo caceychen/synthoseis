@@ -29,6 +29,7 @@ References
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 
 import numpy as np
@@ -109,7 +110,17 @@ class PhysicalParams:
     #: al. 1985 mudrock line, Vs = (Vp - 1360) / 1.16 m/s, from the frame Vp).
     shale_vs: str = "frame"
 
-    _CHOICES = {"sand_frame": ("soft", "stiff"), "shale_vs": ("frame", "mudrock")}
+    #: Effective pressure: "lithology" (= Rust; each end-member as its own
+    #: homogeneous Athy column) or "column" (the run's real layered
+    #: overburden, integrated by the pipeline; one pressure per voxel).
+    pressure: str = "lithology"
+    #: Cap the dissolved GOR at the Batzle & Wang (1992) eq. 21b maximum for
+    #: the local P, T (oil at or below its bubble point; free gas is not
+    #: modelled). False = Rust (GOR taken as dissolved at any pressure).
+    oil_bubble_point: bool = False
+
+    _CHOICES = {"sand_frame": ("soft", "stiff"), "shale_vs": ("frame", "mudrock"),
+                "pressure": ("lithology", "column")}
 
     #: (name, low, high) range checks, as in the Rust ``PhysParams::validate``.
     _RANGES = (
@@ -177,6 +188,10 @@ class PhysicalParams:
                 updates[key] = replace(getattr(params, key), **{k: float(v) for k, v in value.items()})
             elif key in cls._CHOICES:
                 updates[key] = str(value)
+            elif key == "oil_bubble_point":
+                if not isinstance(value, bool):
+                    raise ValueError(f"physical_rpm.oil_bubble_point must be true or false, got {value!r}")
+                updates[key] = value
             else:
                 updates[key] = float(value)
         return replace(params, **updates).validate()
@@ -256,6 +271,13 @@ def bw_gas(t, p, gravity):
     return rho, k
 
 
+def bw_max_gor(t, p, api, gravity):
+    """Maximum dissolved GOR (L/L) at T (degC), P (MPa): Batzle & Wang (1992) eq. 21b."""
+    t = np.asarray(t, dtype=np.float64)
+    p = np.asarray(p, dtype=np.float64)
+    return 2.03 * gravity * (p * np.exp(0.02878 * api - 0.00377 * t)) ** 1.205
+
+
 def bw_oil(t, p, api, gor, gravity):
     """Live-oil density (g/cc) at saturation and bulk modulus (GPa), eqs. 20-24."""
     t = np.asarray(t, dtype=np.float64)
@@ -332,22 +354,24 @@ def elastic_from_moduli(k, mu, rho):
     return rho, np.sqrt((k + 4.0 / 3.0 * mu) / rho) * 1000.0, np.sqrt(mu / rho) * 1000.0
 
 
-def _end_member_raw(lith, fluid, z, params, saturation=None, porosity_shift=0.0):
+def _end_member_raw(lith, fluid, z, params, saturation=None, porosity_shift=0.0, w=None, peff=None):
     """(rho, vp, vs, phi) of one end-member at burial depths ``z`` (m).
 
     ``saturation`` is the hydrocarbon saturation for ``fluid`` oil/gas (default:
     ``params.gas_saturation`` / ``params.oil_saturation``). ``porosity_shift``
     is added to the Athy porosity before the frame and Gassmann (clamped to the
     model's valid porosity range); effective pressure keeps the unshifted
-    compaction.
+    compaction. ``w`` (water depth, m) and ``peff`` (effective pressure,
+    MPa) are optional per-depth overrides of ``params.water_depth_m`` and the
+    per-lithology pressure.
     """
     if fluid not in FLUIDS:
         raise ValueError(f"fluid must be one of {FLUIDS}, got {fluid!r}")
     z = np.maximum(np.asarray(z, dtype=np.float64), 0.0)
-    w = max(float(params.water_depth_m), 0.0)
-    peff = np.maximum(
-        effective_pressure(z, lith.phi0, lith.athy_c, lith.rho_m, params.rho_w, params.g), 0.01
-    )
+    w = np.maximum(params.water_depth_m if w is None else np.asarray(w, dtype=np.float64), 0.0)
+    if peff is None:
+        peff = effective_pressure(z, lith.phi0, lith.athy_c, lith.rho_m, params.rho_w, params.g)
+    peff = np.maximum(np.asarray(peff, dtype=np.float64), 0.01)
     phi = np.clip(athy_porosity(lith.phi0, lith.athy_c, z) + float(porosity_shift), 0.01, lith.phi_c - 0.001)
     t = np.clip(params.t_seabed + params.t_gradient * z * 1e-3, 0.0, 200.0)
     pp = np.clip(params.rho_w * 1000.0 * params.g * (w + z) * 1e-6, 0.1, 100.0)
@@ -360,7 +384,10 @@ def _end_member_raw(lith, fluid, z, params, saturation=None, porosity_shift=0.0)
         rho_fl, k_fl = wood(s, rg, kg, rb, kb)
     else:
         s = params.oil_saturation if saturation is None else float(saturation)
-        ro, ko = bw_oil(t, pp, params.oil_api, params.oil_gor, params.gas_gravity)
+        gor = params.oil_gor
+        if params.oil_bubble_point:
+            gor = np.minimum(gor, bw_max_gor(t, pp, params.oil_api, params.gas_gravity))
+        ro, ko = bw_oil(t, pp, params.oil_api, gor, params.gas_gravity)
         rho_fl, k_fl = wood(s, ro, ko, rb, kb)
     k_fl = np.maximum(k_fl, 1e-4)
     frame = stiff_sand_dry if (lith == params.sand and params.sand_frame == "stiff") else soft_sand_dry
@@ -375,19 +402,40 @@ def _end_member_raw(lith, fluid, z, params, saturation=None, porosity_shift=0.0)
     return rho, vp, vs, phi
 
 
-def end_member(lith, fluid, z, params, saturation=None, porosity_shift=0.0):
+def end_member(lith, fluid, z, params, saturation=None, porosity_shift=0.0, w=None, peff=None):
     """(rho, vp, vs, phi) of one end-member at burial depths ``z`` (m).
 
     See ``_end_member_raw``. Non-finite results fall back once to brine sand
     at the same depth, as in Rust (no recursion).
     """
     with np.errstate(invalid="ignore", divide="ignore"):
-        rho, vp, vs, phi = _end_member_raw(lith, fluid, z, params, saturation, porosity_shift)
+        rho, vp, vs, phi = _end_member_raw(lith, fluid, z, params, saturation, porosity_shift, w, peff)
     bad = ~(np.isfinite(rho) & np.isfinite(vp) & np.isfinite(vs) & (rho > 0) & (vp > 0) & (vs >= 0))
     if np.any(bad):
-        fb = _end_member_raw(params.sand, "brine", z, params)
+        fb = _end_member_raw(params.sand, "brine", z, params, w=w, peff=peff)
         rho, vp, vs, phi = (np.where(bad, f, v) for f, v in zip(fb, (rho, vp, vs, phi)))
     return rho, vp, vs, phi
+
+
+def column_effective_pressure(depth_bml, net_to_gross, params):
+    """Effective pressure (MPa) of every voxel from its real column.
+
+    Integrates the buoyant weight of the actual layered column down each
+    trace: bulk density of each voxel = net-to-gross mix of sand and shale at
+    their Athy porosities, brine-filled, minus the pore water (hydrostatic
+    pore pressure). ``depth_bml`` is burial depth (m; <= 0 in the water),
+    last axis is depth.
+    """
+    z = np.maximum(np.asarray(depth_bml, dtype=np.float64), 0.0)
+    ng = np.clip(np.asarray(net_to_gross, dtype=np.float64), 0.0, 1.0)
+    sd, sh = params.sand, params.shale
+    phi_sd = athy_porosity(sd.phi0, sd.athy_c, z)
+    phi_sh = athy_porosity(sh.phi0, sh.athy_c, z)
+    rho_sd = (1 - phi_sd) * sd.rho_m + phi_sd * params.rho_w
+    rho_sh = (1 - phi_sh) * sh.rho_m + phi_sh * params.rho_w
+    buoyant = (ng * rho_sd + (1 - ng) * rho_sh - params.rho_w) * 1000.0 * params.g  # Pa/m
+    dz = np.diff(z, axis=-1, prepend=z[..., :1])
+    return np.maximum(np.cumsum(buoyant * np.clip(dz, 0.0, None), axis=-1) * 1e-6, 0.01)
 
 
 # --------------------------------------------------------------------------- #
@@ -409,15 +457,53 @@ class RPMPhysical(RPMABC):
         self.water_depth_from_config = "water_depth_m" in overrides
 
     def set_water_depth(self, water_depth_m):
-        """Set the water depth (m) used for pore pressure."""
+        """Set the water depth (m) used for pore pressure (1-D / fallback)."""
         self.params = replace(self.params, water_depth_m=float(water_depth_m)).validate()
 
+    def set_column_fields(self, water_depth_map=None, effective_pressure_cube=None):
+        """Per-column water depth (il, xl; m) and per-voxel effective pressure
+        (il, xl, nz; MPa), used for voxels named by ``voxel_context``."""
+        self._water_map = water_depth_map
+        self._peff_cube = effective_pressure_cube
+
+    @contextmanager
+    def voxel_context(self, i, j, k):
+        """Evaluate the next property calls at voxels ``(i, j, k)`` (same
+        order as their depth arrays) with the column fields."""
+        self._ctx = (i, j, k)
+        try:
+            yield self
+        finally:
+            self._ctx = None
+
+    def _context_fields(self, shape):
+        ctx = getattr(self, "_ctx", None)
+        if ctx is None:
+            return None, None
+        i, j, k = ctx
+        wmap = getattr(self, "_water_map", None)
+        pcube = getattr(self, "_peff_cube", None)
+        w = None if wmap is None else np.asarray(wmap)[i, j].reshape(shape)
+        pe = None if pcube is None else np.asarray(pcube)[i, j, k].reshape(shape)
+        return w, pe
+
     def _props(self, lith, fluid, z, saturation=None, porosity_shift=0.0):
-        """(rho, vp, vs, phi) on the unique values of ``z`` (depth volumes repeat a lot)."""
+        """(rho, vp, vs, phi) on the unique (z, w, peff) rows (depth volumes repeat a lot)."""
         z = np.asarray(z, dtype=np.float64)
-        uniq, inv = np.unique(z.ravel(), return_inverse=True)
-        out = end_member(lith, fluid, uniq, self.params, saturation, porosity_shift)
-        return tuple(a[inv].reshape(z.shape) for a in out)
+        w, pe = self._context_fields(z.shape)
+        if w is None and pe is None:
+            uniq, inv = np.unique(z.ravel(), return_inverse=True)
+            out = end_member(lith, fluid, uniq, self.params, saturation, porosity_shift)
+        else:
+            cols = [z.ravel()] + [a.ravel().astype(np.float64) for a in (w, pe) if a is not None]
+            rows, inv = np.unique(np.stack(cols, axis=1), axis=0, return_inverse=True)
+            col, wv, pv = 1, None, None
+            if w is not None:
+                wv, col = rows[:, col], col + 1
+            if pe is not None:
+                pv = rows[:, col]
+            out = end_member(lith, fluid, rows[:, 0], self.params, saturation, porosity_shift, wv, pv)
+        return tuple(a[inv.ravel()].reshape(z.shape) for a in out)
 
     def _end_member_properties(self, lith, fluid, z_rho, z_vp, z_vs, saturation=None, porosity_shift=0.0):
         """One rock state per voxel: rho, vp and vs all come from ``z_rho``.
@@ -485,9 +571,14 @@ class RPMPhysical(RPMABC):
     def calc_gas_sand_properties(self, z_rho, z_vp, z_vs):
         return self._end_member_properties(self.params.sand, "gas", z_rho, z_vp, z_vs)
 
+    supports_recipes = True
+
+    def recipe_sand_properties(self, z, fluid, saturation=None, porosity_shift=0.0):
+        return self._end_member_properties(self.params.sand, fluid, z, z, z, saturation, porosity_shift)
+
     def apply_gassman(self, z_rho, z_vp, z_vs, fluid, gas_saturation=None,
                       oil_saturation=None, porosity_shift=0.0):
-        """Sand properties for ``fluid`` with an explicit saturation and porosity shift.
+        """GeoCrawler-compatible wrapper of ``recipe_sand_properties``.
 
         Returns ``(rho, vp, vs, ai)`` with ``ai = rho * vp``. ``fluid`` may be
         ``"brine"`` (the porosity shift still applies). A saturation of

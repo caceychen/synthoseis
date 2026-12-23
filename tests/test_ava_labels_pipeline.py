@@ -157,12 +157,13 @@ def _fake_seismic(tmp_path, flag, angles=(7, 15, 24), shape=(4, 3, 21)):
     il, xl, nz = shape
     s = SeismicVolume.__new__(SeismicVolume)
     s.cfg = SimpleNamespace(ava_labels=flag, digi=4, work_subfolder=str(tmp_path / "run"),
-                            model_qc_volumes=False, verbose=False)
+                            model_qc_volumes=False, verbose=False,
+                            incident_angles=tuple(a for a in angles if a not in (0, 45)))
     s.angles = tuple(angles)
     s.rfc_raw = rng.normal(size=(len(angles), il, xl, nz - 1)).astype(np.float32)
     depth = np.zeros((il, xl, 3))
     depth[..., 0] = 8.0
-    depth[..., 1] = 36.0  # ms -> 9 samples -> labels muted above sample 4
+    depth[..., 1] = 9.0  # faulted_depth_maps is in samples -> labels muted above sample 4
     s.faults = SimpleNamespace(faulted_depth_maps=depth)
     oil = np.zeros(shape, np.uint8)
     gas = np.zeros(shape, np.uint8)
@@ -238,7 +239,7 @@ def test_write_ava_label_volumes_contents(tmp_path):
 
     out_dir = os.path.join(s.cfg.work_subfolder, AVA_OUTPUT_DIR)
     assert sorted(os.path.basename(p) for p in paths) == sorted(f"{k}.zarr" for k in EXPECTED_STORES)
-    depth_samples = s.faults.faulted_depth_maps / 4.0
+    depth_samples = s.faults.faulted_depth_maps
     expected = {}
     for tag, data in (("clean", rfc_before), ("final", final_before)):
         i, g, lab = measure_ava_volumes([7, 15, 24], data, depth_samples)
@@ -258,7 +259,7 @@ def test_write_ava_label_volumes_contents(tmp_path):
         assert da.attrs["sample_rate_ms"] == 4
         if store.startswith("ava_measured"):
             assert da.attrs["encoding"] == AVA_LABEL_ENCODING
-    # labels muted above horizon 1 (36 ms = 9 samples) minus 5 samples
+    # labels muted above horizon 1 (9 samples) minus 5 samples
     lab = xr.open_zarr(os.path.join(out_dir, "ava_measured_clean.zarr"))["label"].values
     assert not lab[..., :4].any() and lab[..., 4:].any()
     assert xr.open_zarr(os.path.join(out_dir, "interface_top.zarr"))["label"].values.sum() == 2
@@ -267,12 +268,13 @@ def test_write_ava_label_volumes_contents(tmp_path):
     np.testing.assert_array_equal(final, final_before)
 
 
-def test_write_ava_label_volumes_uses_model_angles_with_qc_volumes(tmp_path):
+def test_write_ava_label_volumes_ignores_qc_angles(tmp_path):
+    """The 0/45 deg QC angles of model_qc_volumes must not redefine near/far."""
     s = _fake_seismic(tmp_path, flag=True, angles=(0, 7, 15, 24, 45))
     s.write_ava_label_volumes(s.rfc_raw.copy())
     da = xr.open_zarr(os.path.join(s.cfg.work_subfolder, "ava", "ava_measured_final.zarr"))["label"]
-    assert da.attrs["angles_deg"] == [0, 7, 15, 24, 45]
-    assert (da.attrs["near_angle_deg"], da.attrs["far_angle_deg"]) == (0, 45)
+    assert da.attrs["angles_deg"] == [7, 15, 24]
+    assert (da.attrs["near_angle_deg"], da.attrs["far_angle_deg"]) == (7, 24)
 
 
 # ---------------------------------------------------------------------------

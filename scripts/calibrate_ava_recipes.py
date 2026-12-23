@@ -42,12 +42,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from datagenerator.ava import (  # noqa: E402
-    AVA_V0_CALIBRATION_DEPTHS_M,
     AVA_V0_RECIPES,
     DEPTH_RANGES_V0,
     AVARecipe,
-    forward_model_recipe_at_depth,
     sample_recipe,
+)
+from datagenerator.ava_recipes import (  # noqa: E402
+    AVA_V0_CALIBRATION_DEPTHS_M,
+    forward_model_recipe_at_depth,
 )
 from rockphysics.rpm_physical import RPMPhysical  # noqa: E402
 
@@ -113,50 +115,117 @@ def _bases():
     return list(seen.values())
 
 
-def calibrate(rpm, setup="default", scheme="legacy"):
+def calibrate_one(setup, scheme, mechanism):
+    """Best admitted recipe of one mechanism for one set-up and scheme."""
+    rpm = RPMPhysical(SimpleNamespace(physical_rpm=SETUPS[setup]))
     _SCHEME["value"] = scheme
-    rows = []
-    for base in _bases():
-        target_class = base.target_class
-        if True:
-            admitted = [c for c in _candidates(base) if all(_hits(c, rpm, AVA_V0_CALIBRATION_DEPTHS_M))]
-            best, best_score = None, -1.0
-            # Score only a neutral-first shortlist so the search stays fast.
-            admitted.sort(key=lambda c: (abs(c.porosity_shift) + abs(c.shale_vp_factor - 1.0)))
-            best_hits = None
-            for cand in admitted[:SHORTLIST]:
-                hits = jitter_hits(cand, rpm, np.random.default_rng(SEED))
-                score = float(hits.mean())
-                if score > best_score + 1e-12:
-                    best, best_score, best_hits = cand, score, hits
-            rows.append({
-                "setup": setup,
-                "class_scheme": scheme,
-                "target_class": target_class,
-                "mechanism": base.mechanism,
-                "fluid_type": base.fluid_type,
-                "n_admitted": len(admitted),
-                "porosity_shift": None if best is None else best.porosity_shift,
-                "gas_saturation": None if best is None else best.gas_saturation,
-                "oil_saturation": None if best is None else best.oil_saturation,
-                "shale_vp_factor": None if best is None else best.shale_vp_factor,
-                "robust_hit_rate": None if best is None else round(best_score, 3),
-                "worst_depth_hit_rate": None if best is None else round(float(best_hits.mean(axis=0).min()), 3),
-                "whole_window_hit_rate": None if best is None else round(float(best_hits.all(axis=1).mean()), 3),
-                "window_m": "-".join(str(int(x)) for x in DEPTH_RANGES_V0.get(base.mechanism, ())),
-            })
-    return rows
+    base = next(b for b in _bases() if b.mechanism == mechanism)
+    admitted = [c for c in _candidates(base) if all(_hits(c, rpm, AVA_V0_CALIBRATION_DEPTHS_M))]
+    # Score only a neutral-first shortlist so the search stays fast.
+    admitted.sort(key=lambda c: (abs(c.porosity_shift) + abs(c.shale_vp_factor - 1.0)))
+    best, best_score, best_hits = None, -1.0, None
+    for cand in admitted[:SHORTLIST]:
+        hits = jitter_hits(cand, rpm, np.random.default_rng(SEED))
+        score = float(hits.mean())
+        if score > best_score + 1e-12:
+            best, best_score, best_hits = cand, score, hits
+    return {
+        "setup": setup,
+        "class_scheme": scheme,
+        "target_class": base.target_class,
+        "mechanism": mechanism,
+        "fluid_type": base.fluid_type,
+        "n_admitted": len(admitted),
+        "porosity_shift": None if best is None else best.porosity_shift,
+        "gas_saturation": None if best is None else best.gas_saturation,
+        "oil_saturation": None if best is None else best.oil_saturation,
+        "shale_vp_factor": None if best is None else best.shale_vp_factor,
+        "robust_hit_rate": None if best is None else round(best_score, 3),
+        "worst_depth_hit_rate": None if best is None else round(float(best_hits.mean(axis=0).min()), 3),
+        "whole_window_hit_rate": None if best is None else round(float(best_hits.all(axis=1).mean()), 3),
+        "window_m": "-".join(str(int(x)) for x in DEPTH_RANGES_V0.get(mechanism, ())),
+    }
+
+
+CLASS_ORDER = ("III", "II", "I", "IIp", "IV")
+LIBRARY_START = "AVA_V0_RECIPES: dict = {"
+AVA_PY = ROOT / "datagenerator" / "ava.py"
+
+
+def library_source(rows):
+    """Python source of ``AVA_V0_RECIPES``: one recipe per distinct admitted
+    (mechanism, parameters), tagged with the set-ups / schemes it came from."""
+    def num(x):
+        v = round(float(x), 2)
+        return repr(0.0 if v == 0 else v)
+
+    entries = {}
+    for r in rows:
+        if r["porosity_shift"] is None:
+            continue
+        key = (r["target_class"], r["mechanism"], r["fluid_type"], num(r["porosity_shift"]),
+               num(r["gas_saturation"]), num(r["oil_saturation"]), num(r["shale_vp_factor"]))
+        entries.setdefault(key, []).append(
+            f"{r['setup']}/{r['class_scheme']} {r['robust_hit_rate']:.2f}/{r['worst_depth_hit_rate']:.2f}"
+        )
+    out = [
+        LIBRARY_START,
+        "    # Generated by scripts/calibrate_ava_recipes.py --write; do not edit by hand.",
+        "    # Each entry: set-up/class scheme it was calibrated for, pooled/worst-depth",
+        "    # hit rate (config/benchmarks/ava_calibration_physical.csv). A run keeps the",
+        "    # recipes admitted on its own RPM, scheme and Zoeppritz form.",
+    ]
+    from datagenerator.ava import AVA_V0_MECHANISM_CODES
+
+    for cls in CLASS_ORDER:
+        out.append(f'    "{cls}": [')
+        # stable order: by mechanism code (geocrawler mechanisms first), then parameters
+        keys = sorted((k for k in entries if k[0] == cls),
+                      key=lambda k: (AVA_V0_MECHANISM_CODES.get(k[1], 99), k[3:]))
+        for key in keys:
+            tags = entries[key]
+            _, mech, fluid, ps, gs, os_, sf = key
+            out += [
+                f"        AVARecipe(  # {'; '.join(tags)}",
+                f'            target_class="{cls}", mechanism="{mech}", fluid_type="{fluid}",',
+                f"            gas_saturation={gs}, oil_saturation={os_},",
+                f"            porosity_shift={ps}, shale_vp_factor={sf},",
+                "        ),",
+            ]
+        out.append("    ],")
+    out.append("}")
+    return "\n".join(out) + "\n"
+
+
+def write_library(rows):
+    src = AVA_PY.read_text()
+    start = src.index(LIBRARY_START)
+    end = src.index("\n}\n", start) + 3
+    AVA_PY.write_text(src[:start] + library_source(rows) + src[end:])
 
 
 def main(argv=None):
+    from concurrent.futures import ProcessPoolExecutor
+
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--write", action="store_true", help=f"write {CSV_PATH.relative_to(ROOT)}")
+    ap.add_argument("--write", action="store_true",
+                    help=f"write {CSV_PATH.relative_to(ROOT)} and the library in datagenerator/ava.py")
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--from-csv", action="store_true",
+                    help="only regenerate the library in datagenerator/ava.py from the CSV")
     args = ap.parse_args(argv)
-    rows = []
-    for setup, overrides in SETUPS.items():
-        rpm = RPMPhysical(SimpleNamespace(physical_rpm=overrides))
-        for scheme in SCHEMES:
-            rows += calibrate(rpm, setup, scheme)
+    if args.from_csv:
+        def val(r, k):
+            v = r[k]
+            return None if v == "" else (float(v) if k not in ("setup", "class_scheme", "target_class",
+                                                                  "mechanism", "fluid_type", "window_m") else v)
+        rows = [{k: val(r, k) for k in r} for r in csv.DictReader(CSV_PATH.open())]
+        write_library(rows)
+        print(f"wrote the library in {AVA_PY}")
+        return
+    jobs = [(setup, scheme, b.mechanism) for setup in SETUPS for scheme in SCHEMES for b in _bases()]
+    with ProcessPoolExecutor(args.workers) as pool:
+        rows = list(pool.map(calibrate_one, *zip(*jobs)))
     for r in rows:
         print(r)
     if args.write:
@@ -165,7 +234,8 @@ def main(argv=None):
             w = csv.DictWriter(fh, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
-        print(f"wrote {CSV_PATH}")
+        write_library(rows)
+        print(f"wrote {CSV_PATH} and the library in {AVA_PY}")
 
 
 if __name__ == "__main__":

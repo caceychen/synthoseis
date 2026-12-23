@@ -406,7 +406,7 @@ def test_normalise_class_distribution_rejects_bad_input(bad):
 
 def test_normalise_ava_control_config_defaults_and_overrides():
     assert normalise_ava_control_config(None) == {
-        "enabled": False, "recipe_applied": False, "class_scheme": "legacy",
+        "enabled": False, "recipe_applied": False, "class_scheme": "legacy", "fluid_policy": "match",
         "class_distribution": {}, "depth_overrides": [],
     }
     with pytest.raises(ValueError, match="class_scheme"):
@@ -468,7 +468,10 @@ def _build_fluid_volumes():
 
 
 _CONTROL = normalise_ava_control_config(
-    {"enabled": True, "recipe_applied": True, "class_distribution": {"II": 0.5, "III": 0.5}}
+    # "relabel": any recipe fluid (geocrawler's assignment), so these tests
+    # check numbering / volume consistency independent of the closure fluid.
+    {"enabled": True, "recipe_applied": True, "fluid_policy": "relabel",
+     "class_distribution": {"II": 0.5, "III": 0.5}}
 )
 
 
@@ -559,7 +562,8 @@ def test_adjacent_oil_and_gas_keep_distinct_ids():
 def test_every_class_has_a_recipe(cls):
     oil, gas = _build_fluid_volumes()
     control = normalise_ava_control_config(
-        {"enabled": True, "recipe_applied": True, "class_distribution": {cls: 1.0}}
+        {"enabled": True, "recipe_applied": True, "fluid_policy": "relabel",
+         "class_distribution": {cls: 1.0}}
     )
     _, _, t_body, valid, mechanism, assignments, _ = build_ava_semantic_labels(
         oil, gas, ava_control=control, rng=default_rng(42), digi=1, recipes=AVA_V0_RECIPES,
@@ -576,7 +580,8 @@ def test_recipe_library_covers_all_classes_and_known_values():
     assert set(AVA_V0_RECIPES) == {"I", "IIp", "II", "III", "IV"}
     r3 = AVA_V0_RECIPES["III"][0]
     assert (r3.mechanism, r3.fluid_type) == ("clean_gas", "gas")
-    assert {(r.mechanism, r.fluid_type) for r in AVA_V0_RECIPES["II"]} == {("transition_brine", "brine")}
+    assert {(r.mechanism, r.fluid_type) for r in AVA_V0_RECIPES["II"]} == {
+        ("transition_brine", "brine"), ("dim_gas", "gas"), ("dim_oil", "oil")}
     assert {r.mechanism for r in AVA_V0_RECIPES["IIp"]} == {"near_critical_gas", "oil_iip"}
     for recipes in AVA_V0_RECIPES.values():
         for recipe in recipes:
@@ -625,10 +630,10 @@ def test_sample_recipe_golden_draw_order_and_bounds():
     assert out.gas_saturation == min(1.0, base.gas_saturation + u_sg)
     assert (out.target_class, out.mechanism, out.oil_saturation) == ("III", "clean_gas", 0.0)
 
-    brine = sample_recipe(default_rng(1), AVA_V0_RECIPES["II"][0])
+    brine = sample_recipe(default_rng(1), next(r for r in AVA_V0_RECIPES["II"] if r.fluid_type == "brine"))
     assert brine.gas_saturation == brine.oil_saturation == 0.0
-    oil = sample_recipe(default_rng(1), AVA_V0_RECIPES["IIp"][1])
-    assert oil.gas_saturation == 0.0 and abs(oil.oil_saturation - AVA_V0_RECIPES["IIp"][1].oil_saturation) <= 0.05
+    oil = sample_recipe(default_rng(1), next(r for r in AVA_V0_RECIPES["IIp"] if r.fluid_type == "oil"))
+    assert oil.gas_saturation == 0.0 and abs(oil.oil_saturation - next(r for r in AVA_V0_RECIPES["IIp"] if r.fluid_type == "oil").oil_saturation) <= 0.05
     assert oil.oil_saturation > 0.0  # calibrated saturations stay valid under jitter
     # clipped at the admissible bound
     edge = AVARecipe(target_class="IV", mechanism="soft_gas", fluid_type="gas",

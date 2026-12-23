@@ -794,19 +794,30 @@ class Parameters:
         if self.ava_control["enabled"]:
             from rockphysics.RockPropertyModels import select_rpm
 
-            from datagenerator.ava import unadmitted_ava_classes
+            from datagenerator.ava_recipes import unadmitted_ava_classes
 
             rpm = select_rpm(self)
-            if not hasattr(rpm, "apply_gassman"):
+            if not getattr(rpm, "supports_recipes", False):
                 raise ValueError(
-                    f"ava_control.enabled needs an RPM with apply_gassman; project "
+                    f"ava_control.enabled needs an RPM with AVA recipe support; project "
                     f"{self.project!r} has none (use \"physical\")"
                 )
+            # Approximate the run's water depth by the configured seabed depth
+            # (metres); the run re-checks recipes with the real seabed.
+            if hasattr(rpm, "set_water_depth") and not rpm.water_depth_from_config:
+                rpm.set_water_depth(float(np.mean(d["seabed_min_depth"])))
             requested = set(self.ava_control["class_distribution"])
             for override in self.ava_control["depth_overrides"]:
                 requested |= set(override["class_distribution"])
+            from datagenerator.ava import AVA_V0_RECIPES
+
+            library = AVA_V0_RECIPES
+            if self.ava_control["fluid_policy"] == "match":
+                # closures hold oil or gas, so only hydrocarbon recipes can apply
+                library = {c: [r for r in lst if r.fluid_type != "brine"]
+                           for c, lst in AVA_V0_RECIPES.items()}
             bad = unadmitted_ava_classes(
-                rpm, requested,
+                rpm, requested, recipes=library,
                 zoeppritz_form=self.zoeppritz_form,
                 class_scheme=self.ava_control["class_scheme"],
             )
@@ -814,7 +825,8 @@ class Parameters:
                 raise ValueError(
                     f"ava_control requests AVA class(es) {bad} but no recipe reaches them on "
                     f"the {self.project!r} rock physics with class_scheme "
-                    f"{self.ava_control['class_scheme']!r}; drop them from class_distribution "
+                    f"{self.ava_control['class_scheme']!r} and fluid_policy "
+                    f"{self.ava_control['fluid_policy']!r}; drop them from class_distribution "
                     "or change physical_rpm (see docs/ava-recipes-public-rpm.md)"
                 )
 

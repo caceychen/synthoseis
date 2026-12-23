@@ -10,11 +10,9 @@ the ``AVARecipe`` dataclass, the scalar Zoeppritz helper and
 Cacey Chen (2026-05-13..14).
 
 The recipe -> rock-physics functions (``forward_model_recipe_at_depth``,
-``admit_v0_recipe``, ``apply_v0_recipe_to_voxels``, ``apply_v0_recipes_to_cube``)
-are re-written here against a generic RPM interface instead of geocrawler's
-WATM model: any RPM with ``calc_shale_properties`` and an ``apply_gassman``
-that accepts ``gas_saturation`` / ``oil_saturation`` / ``porosity_shift`` and
-``fluid="brine"`` works. The public ``rockphysics.rpm_physical.RPMPhysical``
+``admit_v0_recipe``, ``apply_v0_recipe_to_voxels``, ``apply_v0_recipes_to_cube``,
+certification) live in ``datagenerator.ava_recipes`` and use the RPM recipe
+interface of ``rockphysics.rpm_abc.RPMABC`` instead of geocrawler's WATM model. The public ``rockphysics.rpm_physical.RPMPhysical``
 is such an RPM, and ``AVA_V0_RECIPES`` is calibrated against it (see
 ``docs/ava-recipes-public-rpm.md``). Recipes drive rock properties only with
 ``ava_control.enabled`` (off by default).
@@ -54,7 +52,21 @@ AVA_V0_MECHANISM_CODES = {
     "near_critical_gas": 4,
     "soft_gas": 5,
     "oil_iip": 6,
+    # hydrocarbon mechanisms for classes II and I, so fluid_policy "match"
+    # (recipe fluid = closure fluid) can still reach them
+    "dim_gas": 7,
+    "dim_oil": 8,
+    "hard_oil": 9,
 }
+
+#: ``fluid_policy`` values of ``ava_control``: "match" keeps the closure's
+#: fluid (fluid labels stay true); "relabel" lets the recipe change it (the
+#: recipe fluid is then the fluid truth, ``ava_recipe_fluid``).
+AVA_FLUID_POLICIES = ("match", "relabel")
+#: Codes of the ``ava_recipe_fluid`` volume.
+AVA_FLUID_CODES = {"brine": 1, "oil": 2, "gas": 3}
+#: Gas saturation below which a gas recipe is "fizz" gas (``ava_fizz_gas``).
+FIZZ_GAS_MAX_SATURATION = 0.3
 
 # Depth-range validity windows (metres) for each recipe mechanism. Recipes
 # outside these ranges produce implausible AVO responses; see
@@ -66,6 +78,9 @@ DEPTH_RANGES_V0: dict = {
     "near_critical_gas": (1200.0, 4500.0),
     "soft_gas": (500.0, 4000.0),
     "oil_iip": (800.0, 4500.0),
+    "dim_gas": (800.0, 5000.0),
+    "dim_oil": (800.0, 5000.0),
+    "hard_oil": (1500.0, 5000.0),
 }
 
 _AVA_CLASS_ALIASES = {
@@ -141,10 +156,16 @@ def normalise_ava_control_config(config):
     scheme = config.get("class_scheme", "legacy")
     if scheme not in AVA_CLASS_SCHEMES:
         raise ValueError(f"ava_control.class_scheme must be one of {AVA_CLASS_SCHEMES}, got {scheme!r}")
+    fluid_policy = config.get("fluid_policy", "match")
+    if fluid_policy not in AVA_FLUID_POLICIES:
+        raise ValueError(
+            f"ava_control.fluid_policy must be one of {AVA_FLUID_POLICIES}, got {fluid_policy!r}"
+        )
     return {
         "enabled": bool(config.get("enabled", False)),
         "recipe_applied": bool(config.get("recipe_applied", False)),
         "class_scheme": scheme,
+        "fluid_policy": fluid_policy,
         "class_distribution": normalise_ava_class_distribution(config.get("class_distribution")),
         "depth_overrides": depth_overrides,
     }
@@ -294,6 +315,10 @@ def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=
     ``depth_bml``, recipes are also limited to those whose ``DEPTH_RANGES_V0``
     window contains that depth (``get_depth_valid_recipes``).
 
+    ``ava_control["fluid_policy"] == "match"`` (default) only uses recipes
+    whose fluid is the closure's (oil or gas); a class with no such recipe
+    leaves the closure without a target when ``recipe_check`` is given.
+
     ``recipe_check(recipe, depth_m) -> bool`` (optional) certifies each
     jittered recipe at the closure's top depth; a miss is redrawn up to
     ``MAX_RECIPE_DRAWS`` times, after which the closure gets no target and
@@ -328,8 +353,9 @@ def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=
 
     # Label each fluid mask independently (same connectivity as the closure
     # ledger) so adjacent oil and gas closures keep distinct ids.
+    fluid_policy = ava_control.get("fluid_policy", "match")
     next_global_id = 1
-    for fluid_mask in (oil_mask, gas_mask):
+    for closure_fluid, fluid_mask in (("oil", oil_mask), ("gas", gas_mask)):
         if not np.any(fluid_mask):
             continue
         fluid_labels = measure.label(fluid_mask.astype(np.uint8), connectivity=2, background=0)
@@ -359,6 +385,8 @@ def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=
             if want_recipes:
                 canonical_class = _CODE_TO_CANONICAL_NAME.get(int(target_label))
                 recipe_list = recipes.get(canonical_class) if canonical_class else None
+                if recipe_list and fluid_policy == "match":
+                    recipe_list = [r for r in recipe_list if r.fluid_type == closure_fluid]
                 if recipe_list and depth_bml is not None:
                     recipe_list = [r for r in recipe_list if _recipe_depth_valid(r, top_depth)] or recipe_list
                 recipe = None
@@ -549,110 +577,145 @@ class AVARecipe:
 # Each key maps to a list of recipes; when a class has several, assignment
 # picks one at random and jitters it via ``sample_recipe``.
 AVA_V0_RECIPES: dict = {
-    # Calibrated on RPMPhysical for each set-up x class scheme in
-    # scripts/calibrate_ava_recipes.py (evidence:
-    # config/benchmarks/ava_calibration_physical.csv; rates = pooled / worst
-    # depth hit rate of jittered copies across the depth window). A run keeps
-    # only the recipes admitted on its own RPM, scheme and Zoeppritz form
-    # (``admitted_recipes``), so the list can hold several set-ups.
+    # Generated by scripts/calibrate_ava_recipes.py --write; do not edit by hand.
+    # Each entry: set-up/class scheme it was calibrated for, pooled/worst-depth
+    # hit rate (config/benchmarks/ava_calibration_physical.csv). A run keeps the
+    # recipes admitted on its own RPM, scheme and Zoeppritz form.
     "III": [
-        AVARecipe(  # default/legacy pooled 0.50 worst 0.05
-            target_class="III", mechanism="clean_gas", fluid_type="gas",
-            gas_saturation=1.0, oil_saturation=0.0,
-            porosity_shift=-0.06, shale_vp_factor=0.98,
-        ),
-        AVARecipe(  # default/textbook pooled 0.91 worst 0.62
+        AVARecipe(  # default/textbook 0.90/0.62
             target_class="III", mechanism="clean_gas", fluid_type="gas",
             gas_saturation=0.45, oil_saturation=0.0,
             porosity_shift=-0.04, shale_vp_factor=1.0,
         ),
-        AVARecipe(  # stiff_mudrock/legacy pooled 0.57 worst 0.28
+        AVARecipe(  # default/legacy 0.50/0.05
             target_class="III", mechanism="clean_gas", fluid_type="gas",
-            gas_saturation=0.75, oil_saturation=0.0,
-            porosity_shift=0.04, shale_vp_factor=1.08,
+            gas_saturation=1.0, oil_saturation=0.0,
+            porosity_shift=-0.06, shale_vp_factor=0.98,
         ),
-        AVARecipe(  # stiff_mudrock/textbook pooled 0.95 worst 0.72
+        AVARecipe(  # stiff_mudrock/textbook 0.95/0.72
             target_class="III", mechanism="clean_gas", fluid_type="gas",
             gas_saturation=1.0, oil_saturation=0.0,
             porosity_shift=0.04, shale_vp_factor=1.0,
         ),
+        AVARecipe(  # stiff_mudrock/legacy 0.57/0.28
+            target_class="III", mechanism="clean_gas", fluid_type="gas",
+            gas_saturation=1.0, oil_saturation=0.0,
+            porosity_shift=0.04, shale_vp_factor=1.06,
+        ),
     ],
     "II": [
-        AVARecipe(  # default/textbook pooled 0.62 worst 0.00
+        AVARecipe(  # default/textbook 0.62/0.00
             target_class="II", mechanism="transition_brine", fluid_type="brine",
             gas_saturation=0.0, oil_saturation=0.0,
             porosity_shift=-0.1, shale_vp_factor=1.14,
         ),
-        AVARecipe(  # stiff_mudrock/legacy pooled 0.77 worst 0.62
-            target_class="II", mechanism="transition_brine", fluid_type="brine",
-            gas_saturation=0.0, oil_saturation=0.0,
-            porosity_shift=0.0, shale_vp_factor=1.16,
-        ),
-        AVARecipe(  # stiff_mudrock/textbook pooled 0.65 worst 0.33
+        AVARecipe(  # stiff_mudrock/textbook 0.65/0.33
             target_class="II", mechanism="transition_brine", fluid_type="brine",
             gas_saturation=0.0, oil_saturation=0.0,
             porosity_shift=0.0, shale_vp_factor=1.1,
         ),
+        AVARecipe(  # stiff_mudrock/legacy 0.77/0.62
+            target_class="II", mechanism="transition_brine", fluid_type="brine",
+            gas_saturation=0.0, oil_saturation=0.0,
+            porosity_shift=0.0, shale_vp_factor=1.16,
+        ),
+        AVARecipe(  # stiff_mudrock/textbook 0.56/0.00
+            target_class="II", mechanism="dim_gas", fluid_type="gas",
+            gas_saturation=0.35, oil_saturation=0.0,
+            porosity_shift=-0.02, shale_vp_factor=1.08,
+        ),
+        AVARecipe(  # default/textbook 0.44/0.00
+            target_class="II", mechanism="dim_gas", fluid_type="gas",
+            gas_saturation=0.1, oil_saturation=0.0,
+            porosity_shift=-0.1, shale_vp_factor=0.98,
+        ),
+        AVARecipe(  # default/legacy 0.60/0.00
+            target_class="II", mechanism="dim_gas", fluid_type="gas",
+            gas_saturation=0.75, oil_saturation=0.0,
+            porosity_shift=-0.1, shale_vp_factor=1.0,
+        ),
+        AVARecipe(  # stiff_mudrock/legacy 0.80/0.00
+            target_class="II", mechanism="dim_gas", fluid_type="gas",
+            gas_saturation=0.8, oil_saturation=0.0,
+            porosity_shift=0.03, shale_vp_factor=1.0,
+        ),
+        AVARecipe(  # default/textbook 0.60/0.05
+            target_class="II", mechanism="dim_oil", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=0.15,
+            porosity_shift=-0.05, shale_vp_factor=0.98,
+        ),
+        AVARecipe(  # default/legacy 0.52/0.05
+            target_class="II", mechanism="dim_oil", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=1.0,
+            porosity_shift=-0.08, shale_vp_factor=1.02,
+        ),
+        AVARecipe(  # stiff_mudrock/textbook 0.59/0.25
+            target_class="II", mechanism="dim_oil", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=0.1,
+            porosity_shift=0.02, shale_vp_factor=1.02,
+        ),
+        AVARecipe(  # stiff_mudrock/legacy 0.84/0.20
+            target_class="II", mechanism="dim_oil", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=1.0,
+            porosity_shift=0.04, shale_vp_factor=1.0,
+        ),
     ],
     "I": [
-        # Not admitted on any public set-up (gas sand reverses polarity before
-        # 30 deg with the stiff frame); geocrawler WATM values kept as a
-        # starting point for user RPMs. admitted_recipes() filters it out.
-        AVARecipe(
-            target_class="I", mechanism="hard_gas", fluid_type="gas",
-            gas_saturation=0.75, oil_saturation=0.0,
-            porosity_shift=-0.06, shale_vp_factor=0.90,
+        AVARecipe(  # default/textbook 1.00/1.00
+            target_class="I", mechanism="hard_oil", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=0.1,
+            porosity_shift=-0.1, shale_vp_factor=0.96,
         ),
     ],
     "IIp": [
-        AVARecipe(  # default/legacy pooled 1.00 worst 1.00
-            target_class="IIp", mechanism="near_critical_gas", fluid_type="gas",
-            gas_saturation=0.1, oil_saturation=0.0,
-            porosity_shift=-0.1, shale_vp_factor=0.88,
-        ),
-        AVARecipe(  # default/legacy pooled 1.00 worst 1.00
-            target_class="IIp", mechanism="oil_iip", fluid_type="oil",
-            gas_saturation=0.0, oil_saturation=0.1,
-            porosity_shift=-0.1, shale_vp_factor=1.0,
-        ),
-        AVARecipe(  # default/textbook pooled 1.00 worst 0.97
-            target_class="IIp", mechanism="near_critical_gas", fluid_type="gas",
-            gas_saturation=0.2, oil_saturation=0.0,
-            porosity_shift=-0.1, shale_vp_factor=0.84,
-        ),
-        AVARecipe(  # default/textbook pooled 0.93 worst 0.72
-            target_class="IIp", mechanism="oil_iip", fluid_type="oil",
-            gas_saturation=0.0, oil_saturation=0.85,
-            porosity_shift=-0.1, shale_vp_factor=0.94,
-        ),
-        AVARecipe(  # stiff_mudrock/legacy pooled 1.00 worst 0.97
+        AVARecipe(  # stiff_mudrock/legacy 1.00/0.97
             target_class="IIp", mechanism="near_critical_gas", fluid_type="gas",
             gas_saturation=0.1, oil_saturation=0.0,
             porosity_shift=-0.03, shale_vp_factor=1.0,
         ),
-        AVARecipe(  # stiff_mudrock/legacy pooled 1.00 worst 0.97; stiff_mudrock/textbook pooled 0.99 worst 0.90
-            target_class="IIp", mechanism="oil_iip", fluid_type="oil",
-            gas_saturation=0.0, oil_saturation=0.1,
-            porosity_shift=-0.02, shale_vp_factor=1.0,
-        ),
-        AVARecipe(  # stiff_mudrock/textbook pooled 1.00 worst 1.00
+        AVARecipe(  # stiff_mudrock/textbook 1.00/1.00
             target_class="IIp", mechanism="near_critical_gas", fluid_type="gas",
             gas_saturation=0.1, oil_saturation=0.0,
             porosity_shift=-0.04, shale_vp_factor=1.0,
         ),
+        AVARecipe(  # default/legacy 1.00/1.00
+            target_class="IIp", mechanism="near_critical_gas", fluid_type="gas",
+            gas_saturation=0.1, oil_saturation=0.0,
+            porosity_shift=-0.1, shale_vp_factor=0.88,
+        ),
+        AVARecipe(  # default/textbook 1.00/0.97
+            target_class="IIp", mechanism="near_critical_gas", fluid_type="gas",
+            gas_saturation=0.2, oil_saturation=0.0,
+            porosity_shift=-0.1, shale_vp_factor=0.84,
+        ),
+        AVARecipe(  # stiff_mudrock/legacy 1.00/0.97; stiff_mudrock/textbook 0.99/0.90
+            target_class="IIp", mechanism="oil_iip", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=0.1,
+            porosity_shift=-0.02, shale_vp_factor=1.0,
+        ),
+        AVARecipe(  # default/legacy 1.00/1.00
+            target_class="IIp", mechanism="oil_iip", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=0.1,
+            porosity_shift=-0.1, shale_vp_factor=1.0,
+        ),
+        AVARecipe(  # default/textbook 0.93/0.72
+            target_class="IIp", mechanism="oil_iip", fluid_type="oil",
+            gas_saturation=0.0, oil_saturation=0.85,
+            porosity_shift=-0.1, shale_vp_factor=0.94,
+        ),
     ],
     "IV": [
-        AVARecipe(  # default/legacy pooled 0.99 worst 0.82
+        AVARecipe(  # default/legacy 0.99/0.85
             target_class="IV", mechanism="soft_gas", fluid_type="gas",
             gas_saturation=1.0, oil_saturation=0.0,
             porosity_shift=0.0, shale_vp_factor=1.0,
         ),
-        AVARecipe(  # default/textbook pooled 0.78 worst 0.00
+        AVARecipe(  # default/textbook 0.78/0.00
             target_class="IV", mechanism="soft_gas", fluid_type="gas",
-            gas_saturation=1.0, oil_saturation=0.0,
+            gas_saturation=0.75, oil_saturation=0.0,
             porosity_shift=0.05, shale_vp_factor=1.0,
         ),
-        AVARecipe(  # stiff_mudrock/legacy pooled 0.80 worst 0.00
+        AVARecipe(  # stiff_mudrock/legacy 0.81/0.00
             target_class="IV", mechanism="soft_gas", fluid_type="gas",
             gas_saturation=1.0, oil_saturation=0.0,
             porosity_shift=0.1, shale_vp_factor=1.0,
@@ -918,250 +981,3 @@ _zoeppritz_pp = zoeppritz_pp
 _classify_intercept_gradient = classify_intercept_gradient
 _classify_ava_from_ig = classify_ava_from_ig
 _AVO_CLASS_CODES = AVO_IG_CLASS_CODES
-
-
-# ---------------------------------------------------------------------------
-# Recipe -> rock physics (generic RPM interface)
-# ---------------------------------------------------------------------------
-
-#: Angles (deg) of the 1-D forward model that admits a recipe.
-AVA_V0_CALIBRATION_ANGLES_DEG = (9.0, 19.0, 30.0)
-#: Burial depths (m below mudline) at which a recipe must hit its class.
-AVA_V0_CALIBRATION_DEPTHS_M = (1500.0, 2000.0, 2500.0)
-
-
-def _require_recipe_rpm(rpm):
-    if not hasattr(rpm, "apply_gassman"):
-        raise TypeError(
-            f"{type(rpm).__name__} has no apply_gassman(fluid, gas_saturation, oil_saturation, "
-            "porosity_shift); AVA recipes need e.g. the 'physical' RPM"
-        )
-
-
-def recipe_sand_properties(rpm, recipe, z):
-    """(rho, vp, vs) of the recipe's sand at depths ``z`` (m below mudline)."""
-    _require_recipe_rpm(rpm)
-    z = np.asarray(z, dtype=np.float64)
-    rho, vp, vs, _ = rpm.apply_gassman(
-        z, z, z, recipe.fluid_type,
-        gas_saturation=recipe.gas_saturation if recipe.fluid_type == "gas" else None,
-        oil_saturation=recipe.oil_saturation if recipe.fluid_type == "oil" else None,
-        porosity_shift=recipe.porosity_shift,
-    )
-    return np.asarray(rho), np.asarray(vp), np.asarray(vs)
-
-
-def _shuey_fit_scalar(angles_deg, reflectivities):
-    sin2 = np.sin(np.deg2rad(np.asarray(angles_deg, dtype=np.float64))) ** 2
-    mean_x = sin2.mean()
-    mean_y = reflectivities.mean()
-    gradient = float(((sin2 - mean_x) * (reflectivities - mean_y)).sum() / ((sin2 - mean_x) ** 2).sum())
-    return float(mean_y - gradient * mean_x), gradient
-
-
-def forward_model_recipe_at_depth(recipe, depth, rpm, angles_deg=AVA_V0_CALIBRATION_ANGLES_DEG,
-                                  zoeppritz_form="legacy", class_scheme="legacy"):
-    """Shale-over-recipe-sand 1-D Zoeppritz model at one depth.
-
-    Returns a dict with the Shuey intercept / gradient, the resulting class
-    (``classify_ig`` under ``class_scheme``), ``match`` against the target
-    class and the end-member properties. ``zoeppritz_form`` should match the
-    run's (``Parameters.zoeppritz_form``). No cubes are allocated.
-    """
-    if not isinstance(recipe, AVARecipe):
-        raise TypeError(f"forward_model_recipe_at_depth expects AVARecipe, got {type(recipe)!r}")
-    _require_recipe_rpm(rpm)
-    z = np.asarray([float(depth)], dtype=np.float64)
-    shale = rpm.calc_shale_properties(z, z, z)
-    shale_rho = float(np.asarray(shale.rho).reshape(-1)[0])
-    shale_vp = float(np.asarray(shale.vp).reshape(-1)[0]) * recipe.shale_vp_factor
-    shale_vs = float(np.asarray(shale.vs).reshape(-1)[0]) * recipe.shale_vp_factor
-    s_rho, s_vp, s_vs = (float(a.reshape(-1)[0]) for a in recipe_sand_properties(rpm, recipe, z))
-
-    refl = np.array([
-        zoeppritz_pp(shale_vp, shale_vs, shale_rho * 1000.0, s_vp, s_vs, s_rho * 1000.0, a,
-                     exact=zoeppritz_form == "exact")
-        for a in angles_deg
-    ])
-    intercept, gradient = _shuey_fit_scalar(angles_deg, refl)
-    actual = classify_ig(intercept, gradient, class_scheme)
-    return {
-        "mechanism": recipe.mechanism,
-        "target_class": recipe.target_class,
-        "depth_m": float(depth),
-        "intercept": intercept,
-        "gradient": gradient,
-        "actual_class": actual,
-        "match": actual == recipe.target_class,
-        "shale_vp": shale_vp,
-        "shale_vs": shale_vs,
-        "shale_rho": shale_rho,
-        "sand_vp": s_vp,
-        "sand_vs": s_vs,
-        "sand_rho": s_rho,
-    }
-
-
-def admit_v0_recipe(recipe, rpm, depths=AVA_V0_CALIBRATION_DEPTHS_M, **forward_kwargs):
-    """Forward-model rows for ``recipe`` at ``depths``; admitted when every row
-    matches. ``forward_kwargs`` go to ``forward_model_recipe_at_depth``."""
-    return [forward_model_recipe_at_depth(recipe, d, rpm, **forward_kwargs) for d in depths]
-
-
-def recipe_is_admitted(recipe, rpm, depths=AVA_V0_CALIBRATION_DEPTHS_M, **forward_kwargs):
-    return all(row["match"] for row in admit_v0_recipe(recipe, rpm, depths, **forward_kwargs))
-
-
-def admitted_recipes(rpm, recipes=None, depths=AVA_V0_CALIBRATION_DEPTHS_M, **forward_kwargs):
-    """``recipes`` (default ``AVA_V0_RECIPES``) filtered to those admitted on
-    ``rpm``; classes with none are dropped. The library holds recipes
-    calibrated for several rock-physics set-ups; a run uses the ones that
-    work for its own."""
-    recipes = AVA_V0_RECIPES if recipes is None else recipes
-    out = {}
-    for name, lst in recipes.items():
-        ok = [r for r in lst if recipe_is_admitted(r, rpm, depths, **forward_kwargs)]
-        if ok:
-            out[name] = ok
-    return out
-
-
-def apply_v0_recipe_to_voxels(rpm, recipe, z, shale_rho, shale_vp, shale_vs, net_to_gross,
-                              mixing_method="inv_vel"):
-    """Recipe-driven (rho, vp, vs) for voxels at depths ``z``.
-
-    The recipe sand is mixed with the voxels' shale (``shale_vp`` /
-    ``shale_vs`` scaled by ``recipe.shale_vp_factor``) by net-to-gross with
-    the run's mixing method (``EndMemberMixing``, as ``Seismic.calculate_sands``).
-    Returns float32 arrays.
-    """
-    from rockphysics.RockPropertyModels import EndMemberMixing, RockProperties
-
-    if not isinstance(recipe, AVARecipe):
-        raise TypeError(f"apply_v0_recipe_to_voxels expects AVARecipe, got {type(recipe)!r}")
-    sand = RockProperties(*recipe_sand_properties(rpm, recipe, z))
-    shale = RockProperties(
-        np.asarray(shale_rho, dtype=np.float64),
-        np.asarray(shale_vp, dtype=np.float64) * recipe.shale_vp_factor,
-        np.asarray(shale_vs, dtype=np.float64) * recipe.shale_vp_factor,
-    )
-    mix = EndMemberMixing(shale, sand, np.asarray(net_to_gross, dtype=np.float64))
-    if mixing_method == "inv_vel":
-        mix.inverse_velocity_mixing()
-    else:
-        mix.backus_moduli_mixing()
-    return (np.asarray(mix.rho, np.float32), np.asarray(mix.vp, np.float32),
-            np.asarray(mix.vs, np.float32))
-
-
-def apply_v0_recipes_to_cube(props, closure_id_labels, closure_ava_assignments, rpm,
-                             depth, net_to_gross, shale_props, mixing_method="inv_vel"):
-    """Override ``props.rho/vp/vs`` at the sand voxels (``net_to_gross > 0``)
-    of each recipe closure.
-
-    ``shale_props`` holds the voxels' pure shale properties (``rho``, ``vp``,
-    ``vs`` cubes; the pipeline passes the ``*_ff`` volumes, which only ever
-    hold shale) so the recipe sand is re-mixed with shale. ``*_ff`` is left
-    alone. Where ``shale_vp_factor != 1``, the shale voxel directly above the
-    top of each closure column is scaled too, so the top interface sees the
-    change (a one-sample caprock, kept from geocrawler). Returns
-    ``{closure_id: voxel_count}``.
-    """
-    from scipy import ndimage
-
-    if not closure_ava_assignments or closure_id_labels is None:
-        return {}
-    labels = np.asarray(closure_id_labels)
-    ng_all = np.asarray(net_to_gross)
-    boxes = ndimage.find_objects(labels)
-    counts = {}
-    for closure_id, recipe in closure_ava_assignments.items():
-        cid = int(closure_id)
-        if cid < 1 or cid > len(boxes) or boxes[cid - 1] is None:
-            continue
-        box = boxes[cid - 1]
-        li, lj, lk = np.where((labels[box] == cid) & (ng_all[box] > 0))
-        if li.size == 0:
-            continue
-        i, j, k = li + box[0].start, lj + box[1].start, lk + box[2].start
-        rho, vp, vs = apply_v0_recipe_to_voxels(
-            rpm, recipe, depth[i, j, k],
-            shale_props.rho[i, j, k], shale_props.vp[i, j, k], shale_props.vs[i, j, k],
-            ng_all[i, j, k], mixing_method=mixing_method,
-        )
-        props.rho[i, j, k] = rho
-        props.vp[i, j, k] = vp
-        props.vs[i, j, k] = vs
-        counts[cid] = int(i.size)
-
-        if recipe.shale_vp_factor != 1.0:
-            cols = np.stack([i, j], axis=1)
-            uniq, inv = np.unique(cols, axis=0, return_inverse=True)
-            k_top = np.full(len(uniq), np.iinfo(np.int64).max)
-            np.minimum.at(k_top, inv.ravel(), k)
-            keep = k_top > 0
-            ci, cj, ck = uniq[keep, 0], uniq[keep, 1], k_top[keep] - 1
-            outside = labels[ci, cj, ck] == 0
-            ci, cj, ck = ci[outside], cj[outside], ck[outside]
-            props.vp[ci, cj, ck] *= np.float32(recipe.shale_vp_factor)
-            props.vs[ci, cj, ck] *= np.float32(recipe.shale_vp_factor)
-    return counts
-
-
-def unadmitted_ava_classes(rpm, class_names, recipes=None, depths=AVA_V0_CALIBRATION_DEPTHS_M,
-                           **forward_kwargs):
-    """Classes in ``class_names`` with no recipe that hits its class on ``rpm``
-    at every admission depth. Used to reject an ``ava_control`` whose target
-    labels the rock physics could not honour."""
-    ok = admitted_recipes(rpm, recipes, depths, **forward_kwargs)
-    names = sorted({_canonical_ava_class_name(c) for c in class_names}, key=AVA_CLASS_CODES.get)
-    return [n for n in names if n not in ok]
-
-
-#: A recipe closure is certified when at least this share of its columns
-#: shows the target class at the top interface of the rendered properties.
-CERTIFY_MIN_FRACTION = 0.5
-
-
-def certify_recipe_closures(rho, vp, vs, closure_id_labels, assignments,
-                            angles_deg=AVA_V0_CALIBRATION_ANGLES_DEG,
-                            zoeppritz_form="legacy", class_scheme="legacy",
-                            min_fraction=CERTIFY_MIN_FRACTION):
-    """Check each recipe closure's class on the *final* properties.
-
-    For every column of a closure, the top interface (the voxel above the
-    closure's shallowest voxel over that voxel) is forward-modelled with the
-    run's Zoeppritz form at ``angles_deg``, Shuey-fitted and classified with
-    ``class_scheme``. Returns ``{closure_id: (hit_fraction, certified)}``.
-    Catches what the 1-D admission cannot see: jitter, layer depth shifts,
-    net-to-gross mixing and the scaling factors applied after the recipes.
-    """
-    from datagenerator.zoeppritz_kernel import compute_rfc_volumes
-
-    labels = np.asarray(closure_id_labels)
-    sin2 = np.sin(np.deg2rad(np.asarray(angles_deg, dtype=np.float64))) ** 2
-    out = {}
-    for cid, recipe in assignments.items():
-        i, j, k = np.where(labels == int(cid))
-        if i.size == 0:
-            continue
-        cols = np.stack([i, j], axis=1)
-        uniq, inv = np.unique(cols, axis=0, return_inverse=True)
-        k_top = np.full(len(uniq), np.iinfo(np.int64).max)
-        np.minimum.at(k_top, inv.ravel(), k)
-        keep = k_top > 0
-        ci, cj, ck = uniq[keep, 0], uniq[keep, 1], k_top[keep]
-        if ci.size == 0:
-            out[int(cid)] = (0.0, False)
-            continue
-        pair = lambda a: np.stack([a[ci, cj, ck - 1], a[ci, cj, ck]], axis=1)[:, None, :]
-        refl = np.zeros((len(angles_deg), ci.size, 1, 1), dtype=np.float32)
-        compute_rfc_volumes(pair(vp), pair(vs), pair(rho), angles_deg, refl,
-                            exact=zoeppritz_form == "exact")
-        r = refl[:, :, 0, 0].astype(np.float64)
-        mx = sin2.mean()
-        b = ((sin2 - mx)[:, None] * (r - r.mean(axis=0))).sum(axis=0) / ((sin2 - mx) ** 2).sum()
-        a = r.mean(axis=0) - b * mx
-        hits = np.mean([classify_ig(x, y, class_scheme) == recipe.target_class for x, y in zip(a, b)])
-        out[int(cid)] = (float(hits), bool(hits >= min_fraction))
-    return out

@@ -130,13 +130,23 @@ admission, the per-closure checks and the measured labels: `"legacy"`
 I A > 0.02, B < 0 without polarity reversal by 30°; IIp with reversal;
 III A < -0.02, B < 0; IV A < -0.02, B ≥ 0).
 
+`ava_control.fluid_policy`: `"match"` (default) only uses recipes whose fluid
+is the closure's (oil or gas), so fluid labels stay true; `"relabel"` allows
+any recipe fluid and the recipe fluid (`ava_recipe_fluid`) is then the fluid
+truth.
+
 Each jittered recipe is forward-modelled at its closure's top depth and
 redrawn (up to 20 times) if it misses; a closure with no hit gets no
 target. After the whole property build (incl. scaling factors) every recipe
 closure is re-checked on the final properties: `ava_target_certified` keeps a
 target only where at least half of the closure's columns show the target
-class at its top. **Use `ava_target_certified` as training truth.** Per
-closure results are logged under `ava_certification`.
+class at its top, and `ava_target_observed` keeps those whose top interface
+also shows the class in the final stacks (noise, band limit, tuning).
+**Use `ava_target_observed` as training truth.** Also written:
+`ava_recipe_fluid` (fluid of the applied recipe) and `ava_fizz_gas` (gas
+recipes with Sg < 0.3). Per closure results are logged under
+`ava_certification`. Measured labels (`ava_labels`) use only the user
+`incident_angles`.
 
 Validated at start-up: a non-empty class distribution, an RPM with recipe
 support (`physical`), and every requested class reachable by a recipe on that
@@ -155,7 +165,11 @@ optional, defaults equal to the Rust model: `t_seabed` (4 °C), `t_gradient`
 plus two model choices: `sand_frame` (`"soft"`, default = Rust, Dvorkin & Nur
 1996; or `"stiff"`, modified upper Hashin-Shtrikman, for consolidated sands)
 and `shale_vs` (`"frame"`, default = Rust; or `"mudrock"`, Castagna et al.
-1985 Vs = (Vp − 1360)/1.16). ρ, Vp and Vs of a voxel are computed at one
+1985 Vs = (Vp − 1360)/1.16), `pressure` (`"lithology"`, default = Rust; or
+`"column"`, effective pressure from the run's real layered overburden) and
+`oil_bubble_point` (`false` = Rust; `true` caps the dissolved GOR at the
+Batzle & Wang 1992 maximum). Water depth is per column (as Rust) unless
+`water_depth_m` is set. ρ, Vp and Vs of a voxel are computed at one
 depth (the jittered ρ depth), as in the Rust model, so each voxel is one
 consistent rock. Unknown keys and out-of-range values are rejected.
 
