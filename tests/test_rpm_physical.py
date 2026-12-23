@@ -33,14 +33,14 @@ def test_matches_rust_physical_kernel():
     assert worst < 1e-9, worst
 
 
-def test_separate_depth_per_property():
-    """The pipeline jitters the depth of rho, vp and vs independently."""
+def test_one_rock_state_per_voxel():
+    """rho, vp and vs come from one depth (z_rho), as in the Rust model, so a
+    voxel is one Gassmann-consistent rock, not three."""
     rpm = _rpm()
     z1, z2, z3 = np.array([1000.0]), np.array([1500.0]), np.array([2500.0])
     mixed = rpm.calc_brine_sand_properties(z1, z2, z3)
-    assert mixed.rho[0] == rpm.calc_brine_sand_rho(z1)[0]
-    assert mixed.vp[0] == rpm.calc_brine_sand_vp(z2)[0]
-    assert mixed.vs[0] == rpm.calc_brine_sand_vs(z3)[0]
+    same = rpm.calc_brine_sand_properties(z1, z1, z1)
+    assert (mixed.rho[0], mixed.vp[0], mixed.vs[0]) == (same.rho[0], same.vp[0], same.vs[0])
 
 
 def test_unique_depth_evaluation_keeps_shape_and_values():

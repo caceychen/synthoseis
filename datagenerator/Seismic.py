@@ -292,7 +292,10 @@ class SeismicVolume(Geomodel):
             AVA_LABEL_ENCODING,
             build_baseline_ava_semantic_labels,
             measure_ava_volumes,
+            textbook_ava_class_labels,
         )
+
+        scheme = (getattr(self.cfg, "ava_control", None) or {}).get("class_scheme", "legacy")
         from datagenerator.output_writer import write_ava_volumes
 
         angles = [int(a) if float(a).is_integer() else float(a) for a in self.angles]
@@ -305,7 +308,11 @@ class SeismicVolume(Geomodel):
         }
         label_attrs = {
             "encoding": AVA_LABEL_ENCODING,
-            "classification": "near/far amplitude rules of datagenerator.ava.compute_ava_class_labels",
+            "classification": (
+                "textbook intercept/gradient rules of datagenerator.ava.textbook_ava_class_labels"
+                if scheme == "textbook"
+                else "near/far amplitude rules of datagenerator.ava.compute_ava_class_labels"
+            ),
             "mute": "zero above depth horizon 1 minus 5 samples",
         }
         volumes = {}
@@ -314,6 +321,8 @@ class SeismicVolume(Geomodel):
             ("final", "normalised cumsum (noise added, band-limited)", final_data),
         ):
             intercept, gradient, labels = measure_ava_volumes(angles, data, depth_samples)
+            if scheme == "textbook":
+                labels = textbook_ava_class_labels(intercept, gradient, depth_samples)
             volumes[f"intercept_{tag}"] = (
                 intercept, "intercept",
                 {"source": source, "description": "Shuey intercept A of R = A + B sin^2(theta)"},
@@ -360,6 +369,12 @@ class SeismicVolume(Geomodel):
                 targets["ava_mechanism_body"], "label",
                 {"encoding": {str(v): k for k, v in AVA_V0_MECHANISM_CODES.items()},
                  "description": "recipe mechanism of each recipe closure body (0 none)"},
+            )
+            volumes["ava_target_certified"] = (
+                targets["ava_target_certified"], "label",
+                {**target_attrs, "description": "ava_target_body where the final properties "
+                 "show the target class at the closure top (>= half of its columns); "
+                 "use this as training truth"},
             )
             volumes["ava_closure_id"] = (
                 targets["closure_id"], "label",
@@ -447,7 +462,10 @@ class SeismicVolume(Geomodel):
         n_ang = len(self.angles)
         il, xl, z = _rho.shape
         out = np.zeros((n_ang, il, xl, z - 1), dtype=np.float32)
-        _numba_compute_rfc(_vp, _vs, _rho, self.angles, out)
+        _numba_compute_rfc(
+            _vp, _vs, _rho, self.angles, out,
+            exact=getattr(self.cfg, "zoeppritz_form", "legacy") == "exact",
+        )
         del _rho, _vp, _vs
 
         self.rfc_raw[:] = out
@@ -1150,6 +1168,8 @@ class SeismicVolume(Geomodel):
         mixed_properties = self.apply_scaling_factors(
             mixed_properties, net_to_gross, lith
         )
+        if ava_recipes_on:
+            self.certify_ava_recipes(mixed_properties)
         self.rho[:] = mixed_properties.rho
         self.vp[:] = mixed_properties.vp
         self.vs[:] = mixed_properties.vs
@@ -1177,10 +1197,22 @@ class SeismicVolume(Geomodel):
         ``self.ava_targets`` for ``write_ava_label_volumes``.
         """
         from datagenerator.ava import (
-            AVA_V0_RECIPES,
+            admitted_recipes,
             apply_v0_recipes_to_cube,
             build_ava_semantic_labels,
+            recipe_is_admitted,
         )
+
+        fwd = {
+            "zoeppritz_form": getattr(self.cfg, "zoeppritz_form", "legacy"),
+            "class_scheme": self.cfg.ava_control.get("class_scheme", "legacy"),
+        }
+        # The library holds recipes for several rock-physics set-ups; keep the
+        # ones admitted on this run's RPM (now with its real water depth).
+        recipes = admitted_recipes(rpm, **fwd)
+
+        def recipe_check(recipe, depth_m):
+            return recipe_is_admitted(recipe, rpm, depths=(depth_m,), **fwd)
 
         (
             _interface_top,
@@ -1196,8 +1228,9 @@ class SeismicVolume(Geomodel):
             ava_control=self.cfg.ava_control,
             rng=default_rng(self.cfg.ava_ss),
             digi=self.cfg.digi,
-            recipes=AVA_V0_RECIPES,
+            recipes=recipes,
             depth_bml=depth,
+            recipe_check=recipe_check,
         )
         # *_ff hold the pure shale (sands never write them), so recipe sands
         # are re-mixed with shale, not with the already-mixed sand.
@@ -1226,6 +1259,30 @@ class SeismicVolume(Geomodel):
             val=json.dumps(summary),
         )
         return counts
+
+    def certify_ava_recipes(self, props):
+        """Re-check every recipe closure on the final properties and keep a
+        target only where the rendered class matches (``ava_target_certified``)."""
+        from datagenerator.ava import certify_recipe_closures
+
+        t = self.ava_targets
+        result = certify_recipe_closures(
+            props.rho, props.vp, props.vs, t["closure_id"], t["assignments"],
+            zoeppritz_form=getattr(self.cfg, "zoeppritz_form", "legacy"),
+            class_scheme=self.cfg.ava_control.get("class_scheme", "legacy"),
+        )
+        bad = [cid for cid, (_, ok) in result.items() if not ok]
+        certified = np.array(t["ava_target_body"], copy=True)
+        if bad:
+            certified[np.isin(t["closure_id"], bad)] = 0
+        t["ava_target_certified"] = certified
+        t["certification"] = result
+        self.cfg.write_to_logfile(
+            f"ava_certification: {result}",
+            mainkey="model_parameters",
+            subkey="ava_certification",
+            val=json.dumps({str(k): v for k, v in result.items()}),
+        )
 
     def water_properties(self, lith, properties):
         i, j, k = np.where(lith < 0.0)

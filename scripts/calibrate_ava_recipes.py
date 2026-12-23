@@ -1,6 +1,7 @@
 """Calibrate ``AVA_V0_RECIPES`` against the public physical rock-property model.
 
-For every recipe mechanism (target class and fluid fixed), grid-search the
+For every recipe mechanism (target class and fluid fixed), every rock-physics
+set-up in ``SETUPS`` and every class scheme in ``SCHEMES``, grid-search the
 free parameters inside the ``AVARecipe`` admission bounds:
 
 * ``porosity_shift``   -0.10 .. 0.10 (step 0.01)
@@ -72,8 +73,19 @@ def _candidates(base: AVARecipe):
         )
 
 
+#: Rock-physics set-ups (``physical_rpm`` overrides) and class schemes the
+#: library is calibrated for; a run uses the recipes admitted on its own.
+SETUPS = {
+    "default": {},
+    "stiff_mudrock": {"sand_frame": "stiff", "shale_vs": "mudrock"},
+}
+SCHEMES = ("legacy", "textbook")
+_SCHEME = {"value": "legacy"}
+
+
 def _hits(recipe, rpm, depths):
-    return [forward_model_recipe_at_depth(recipe, d, rpm)["match"] for d in depths]
+    return [forward_model_recipe_at_depth(recipe, d, rpm, class_scheme=_SCHEME["value"])["match"]
+            for d in depths]
 
 
 def _window_depths(mechanism):
@@ -92,10 +104,21 @@ def robust_hit_rate(recipe, rpm, rng):
     return float(jitter_hits(recipe, rpm, rng).mean())
 
 
-def calibrate(rpm):
+def _bases():
+    """One base recipe per mechanism (target class, fluid fixed)."""
+    seen = {}
+    for recipes in AVA_V0_RECIPES.values():
+        for r in recipes:
+            seen.setdefault(r.mechanism, r)
+    return list(seen.values())
+
+
+def calibrate(rpm, setup="default", scheme="legacy"):
+    _SCHEME["value"] = scheme
     rows = []
-    for target_class, recipes in AVA_V0_RECIPES.items():
-        for base in recipes:
+    for base in _bases():
+        target_class = base.target_class
+        if True:
             admitted = [c for c in _candidates(base) if all(_hits(c, rpm, AVA_V0_CALIBRATION_DEPTHS_M))]
             best, best_score = None, -1.0
             # Score only a neutral-first shortlist so the search stays fast.
@@ -107,6 +130,8 @@ def calibrate(rpm):
                 if score > best_score + 1e-12:
                     best, best_score, best_hits = cand, score, hits
             rows.append({
+                "setup": setup,
+                "class_scheme": scheme,
                 "target_class": target_class,
                 "mechanism": base.mechanism,
                 "fluid_type": base.fluid_type,
@@ -127,8 +152,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--write", action="store_true", help=f"write {CSV_PATH.relative_to(ROOT)}")
     args = ap.parse_args(argv)
-    rpm = RPMPhysical(SimpleNamespace())
-    rows = calibrate(rpm)
+    rows = []
+    for setup, overrides in SETUPS.items():
+        rpm = RPMPhysical(SimpleNamespace(physical_rpm=overrides))
+        for scheme in SCHEMES:
+            rows += calibrate(rpm, setup, scheme)
     for r in rows:
         print(r)
     if args.write:

@@ -20,24 +20,37 @@ from datagenerator.ava import (
 from rockphysics.rpm_example import RPMExample
 from rockphysics.rpm_physical import RPMPhysical
 
-CALIBRATED = ("III", "IIp", "IV")
-
-
 @pytest.fixture(scope="module")
 def rpm():
     return RPMPhysical(SimpleNamespace())
 
 
-@pytest.mark.parametrize("target_class", CALIBRATED)
-def test_calibrated_recipes_hit_their_class(rpm, target_class):
-    for recipe in AVA_V0_RECIPES[target_class]:
-        rows = admit_v0_recipe(recipe, rpm)
-        assert [r["actual_class"] for r in rows] == [target_class] * len(AVA_V0_CALIBRATION_DEPTHS_M)
+@pytest.mark.parametrize(
+    "overrides, scheme, form, unreachable",
+    [
+        ({}, "legacy", "legacy", ["I", "II"]),
+        ({}, "textbook", "legacy", ["I"]),
+        ({"sand_frame": "stiff", "shale_vs": "mudrock"}, "legacy", "legacy", ["I"]),
+        ({"sand_frame": "stiff", "shale_vs": "mudrock"}, "textbook", "exact", ["IV"]),
+    ],
+)
+def test_admitted_recipes_hit_their_class(overrides, scheme, form, unreachable):
+    """Regression pin of docs/ava-recipes-public-rpm.md (class coverage)."""
+    from datagenerator.ava import admitted_recipes
+
+    r = RPMPhysical(SimpleNamespace(physical_rpm=overrides))
+    fwd = dict(class_scheme=scheme, zoeppritz_form=form)
+    ok = admitted_recipes(r, **fwd)
+    assert sorted(set(AVA_V0_RECIPES) - set(ok)) == sorted(unreachable)
+    for name, recipes in ok.items():
+        for recipe in recipes:
+            rows = admit_v0_recipe(recipe, r, **fwd)
+            assert [x["actual_class"] for x in rows] == [name] * len(AVA_V0_CALIBRATION_DEPTHS_M)
 
 
 def test_unreachable_classes_are_reported(rpm):
-    """Class I and II are not reachable with the default public rock physics
-    (shale Vp/Vs below brine-sand Vp/Vs); ava_control must refuse them."""
+    """Regression pin: with default physics and the legacy scheme, I and II
+    have no admitted recipe, so ava_control must refuse them."""
     assert unadmitted_ava_classes(rpm, ["I", "II", "III", "IIp", "IV"]) == ["I", "II"]
     assert unadmitted_ava_classes(rpm, ["III", 5]) == []
 
@@ -111,6 +124,9 @@ def _config(tmp_path, **overrides):
         (dict(project="example", ava_control={"enabled": True, "class_distribution": {"III": 1}}),
          "apply_gassman"),
         (dict(physical_rpm={"salinity": 2.0}), "salinity"),
+        (dict(zoeppritz_form="textbook"), "zoeppritz_form"),
+        (dict(ava_control={"enabled": True, "class_scheme": "rw", "class_distribution": {"III": 1}}),
+         "class_scheme"),
     ],
 )
 def test_config_validation(tmp_path, overrides, match):
@@ -138,6 +154,8 @@ def test_pipeline_applies_recipes_and_writes_targets(tmp_path):
     closure_id = xr.open_zarr(f"{work}/ava/ava_closure_id.zarr")["label"].values
     assert set(np.unique(target)) <= {0, 4, 5} and target.max() > 0
     np.testing.assert_array_equal(target > 0, closure_id > 0)
+    certified = xr.open_zarr(f"{work}/ava/ava_target_certified.zarr")["label"].values
+    assert np.all((certified == 0) | (certified == target))
 
 
 def test_pipeline_water_depth_is_seabed_in_metres(monkeypatch):
@@ -158,3 +176,100 @@ def test_pipeline_water_depth_is_seabed_in_metres(monkeypatch):
     monkeypatch.setattr(seismic, "select_rpm", lambda cfg: fixed)
     seismic.SeismicVolume.build_elastic_properties(stub)
     assert fixed.params.water_depth_m == 300.0  # user value kept
+
+
+# --- exact Zoeppritz, textbook classes, certification ----------------------
+
+def test_exact_zoeppritz_matches_bruges_and_legacy_is_unchanged():
+    from bruges.reflection import zoeppritz_rpp
+
+    from datagenerator.ava import zoeppritz_pp
+    from datagenerator.zoeppritz_kernel import compute_rfc_volumes
+
+    upper, lower = (3000.0, 1600.0, 2300.0), (3500.0, 2100.0, 2400.0)
+    ref = float(np.real(zoeppritz_rpp(*upper, *lower, 30.0)))
+    assert zoeppritz_pp(*upper, *lower, 30.0, exact=True) == pytest.approx(ref, rel=1e-9)
+    # documented legacy value (docs/zoeppritz-fix.md): about half the textbook one
+    assert zoeppritz_pp(*upper, *lower, 30.0) == pytest.approx(0.01660, abs=5e-5)
+
+    col = lambda i: np.array([[[upper[i], lower[i]]]], np.float32)
+    out = np.zeros((1, 1, 1, 1), np.float32)
+    compute_rfc_volumes(col(0), col(1), col(2), [30.0], out, exact=True)
+    assert out[0, 0, 0, 0] == pytest.approx(ref, rel=1e-5)
+
+
+@pytest.mark.parametrize(
+    "a, b, expected",
+    [(0.10, -0.05, "I"), (0.05, -0.30, "IIp"), (0.01, -0.10, "II"), (0.01, 0.10, None),
+     (-0.10, -0.10, "III"), (-0.10, 0.05, "IV"), (0.10, 0.05, None)],
+)
+def test_textbook_classes(a, b, expected):
+    from datagenerator.ava import (
+        AVA_CLASS_CODES,
+        classify_intercept_gradient_textbook,
+        textbook_ava_class_labels,
+    )
+
+    assert classify_intercept_gradient_textbook(a, b) == expected
+    code = textbook_ava_class_labels(np.array([[[a]]]), np.array([[[b]]]))[0, 0, 0]
+    assert code == (AVA_CLASS_CODES[expected] if expected else 0)
+
+
+def test_stiff_frame_and_mudrock_vs_options():
+    from rockphysics.rpm_physical import mudrock_vs
+
+    z = np.array([2000.0])
+    soft, stiff = _rpm_with(), _rpm_with(sand_frame="stiff")
+    assert stiff.calc_brine_sand_vp(z)[0] > soft.calc_brine_sand_vp(z)[0]
+    assert stiff.calc_shale_vp(z)[0] == soft.calc_shale_vp(z)[0]  # shale unaffected
+    mud = _rpm_with(shale_vs="mudrock")
+    assert mud.calc_shale_vs(z)[0] == pytest.approx(mudrock_vs(soft.calc_shale_vp(z))[0])
+    assert mud.calc_shale_vp(z)[0] == soft.calc_shale_vp(z)[0]
+    with pytest.raises(ValueError, match="sand_frame"):
+        _rpm_with(sand_frame="cemented")
+
+
+def _rpm_with(**overrides):
+    return RPMPhysical(SimpleNamespace(physical_rpm=overrides))
+
+
+def test_recipe_check_redraws_then_drops_the_closure():
+    from numpy.random import default_rng
+
+    from datagenerator.ava import build_ava_semantic_labels
+
+    gas = np.zeros((4, 4, 6), np.uint8)
+    gas[1:3, 1:3, 2:4] = 1
+    control = {"enabled": True, "recipe_applied": True,
+               "class_distribution": {"IV": 1.0}, "depth_overrides": []}
+    calls = []
+    out = build_ava_semantic_labels(
+        np.zeros_like(gas), gas, ava_control=control, rng=default_rng(0), recipes=AVA_V0_RECIPES,
+        recipe_check=lambda r, z: calls.append(z) or False,
+    )
+    target, assignments, ids = out[2], out[5], out[6]
+    assert len(calls) == 20 and assignments == {} and target.max() == 0 and ids.max() == 0
+    out = build_ava_semantic_labels(
+        np.zeros_like(gas), gas, ava_control=control, rng=default_rng(0), recipes=AVA_V0_RECIPES,
+        recipe_check=lambda r, z: True,
+    )
+    assert list(out[5]) == [1] and out[2].max() == 5
+
+
+def test_certification_detects_hit_and_miss(rpm):
+    from datagenerator.ava import certify_recipe_closures
+
+    z = np.array([2000.0])
+    shale = rpm.calc_shale_properties(z, z, z)
+    gas = rpm.apply_gassman(z, z, z, "gas", gas_saturation=1.0)
+    shape = (2, 2, 4)
+    cube = lambda top, bottom: np.concatenate(
+        [np.full(shape[:2] + (2,), top, np.float32), np.full(shape[:2] + (2,), bottom, np.float32)], axis=2)
+    rho, vp, vs = (cube(shale.rho[0], gas[0][0]), cube(shale.vp[0], gas[1][0]),
+                   cube(shale.vs[0], gas[2][0]))
+    ids = np.zeros(shape, np.int32)
+    ids[:, :, 2:] = 1
+    soft_gas = AVARecipe("IV", "soft_gas", "gas", gas_saturation=1.0)
+    wrong = AVARecipe("I", "hard_gas", "gas", gas_saturation=1.0)
+    assert certify_recipe_closures(rho, vp, vs, ids, {1: soft_gas})[1] == (1.0, True)
+    assert certify_recipe_closures(rho, vp, vs, ids, {1: wrong})[1] == (0.0, False)

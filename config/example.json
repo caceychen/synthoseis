@@ -43,6 +43,7 @@
   "cleanup_intermediates": true,
   "seed_global_numpy_rng": false,
   "ava_labels": false,
+  "zoeppritz_form": "legacy",
   "sand_on_sand_closures": true,
   "angle_gathers": {
     "enabled": false,

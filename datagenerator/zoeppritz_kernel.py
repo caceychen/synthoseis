@@ -44,7 +44,7 @@ import numpy as np
 
 @numba.njit(fastmath=False, cache=True, boundscheck=False, inline="always")
 def _zoep_pp_complex(
-    _vp1, _vs1, _rho1, _vp2, _vs2, _rho2, theta_c
+    _vp1, _vs1, _rho1, _vp2, _vs2, _rho2, theta_c, exact=False
 ):
     """Slow complex-arithmetic PP reflectivity for post-critical angles.
 
@@ -76,9 +76,10 @@ def _zoep_pp_complex(
     hh = aa - dd * ct2 / _vp2 * cp1 / _vs1
 
     det = ee * ff + gg * hh * p * p
+    coef = dd if exact else det
     num = (
         ff * (bb * ct / _vp1 - cc * ct2 / _vp2)
-        - hh * p * p * (aa + det * ct / _vp1 * cp2 / _vs2)
+        - hh * p * p * (aa + coef * ct / _vp1 * cp2 / _vs2)
     )
     return (num / det).real
 
@@ -93,8 +94,14 @@ def zoeppritz_all_angles(
     rho2: np.ndarray,
     angles_rad: np.ndarray,
     out: np.ndarray,
+    exact: bool = False,
 ) -> None:
     """Fill ``out[a, i, j, k]`` with PP reflectivity for all angles.
+
+    ``exact=False`` (default) keeps the legacy expression, which has the
+    denominator ``det`` where Aki & Richards (1980) eq. 5.40 has
+    ``d = 2 (rho2 vs2^2 - rho1 vs1^2)`` (see ``docs/zoeppritz-fix.md``);
+    ``exact=True`` uses the textbook ``d`` (equals bruges ``zoeppritz_rpp``).
 
     Parameters
     ----------
@@ -174,16 +181,17 @@ def zoeppritz_all_angles(
                     hh = aa - dd * ct2 / _vp2 * cp1 / _vs1
 
                     det = ee * ff + gg * hh * p * p
+                    coef = dd if exact else det
                     num = (
                         ff * (bb * ct / _vp1 - cc * ct2 / _vp2)
-                        - hh * p * p * (aa + det * ct / _vp1 * cp2 / _vs2)
+                        - hh * p * p * (aa + coef * ct / _vp1 * cp2 / _vs2)
                     )
                     out[a, i, j, k] = np.float32(num / det)
                 else:
                     # --- Complex fallback for post-critical --------
                     theta_c = complex(angles_rad[a], 0.0)
                     r = _zoep_pp_complex(
-                        _vp1, _vs1, _rho1, _vp2, _vs2, _rho2, theta_c,
+                        _vp1, _vs1, _rho1, _vp2, _vs2, _rho2, theta_c, exact,
                     )
                     out[a, i, j, k] = np.float32(r)
 
@@ -194,8 +202,10 @@ def compute_rfc_volumes(
     rho: np.ndarray,
     angles_deg,
     out: np.ndarray,
+    exact: bool = False,
 ) -> None:
-    """Fill ``out`` with per-angle PP reflectivity.
+    """Fill ``out`` with per-angle PP reflectivity (``exact``: textbook form,
+    see ``zoeppritz_all_angles``).
 
     Shapes: ``vp/vs/rho`` = ``(il, xl, z)``; ``out`` = ``(n_ang, il, xl, z-1)``.
 
@@ -210,4 +220,4 @@ def compute_rfc_volumes(
     rho1 = np.ascontiguousarray(rho[:, :, :-1], dtype=np.float32)
     rho2 = np.ascontiguousarray(rho[:, :, 1:], dtype=np.float32)
     angles_rad = np.deg2rad(np.asarray(angles_deg, dtype=np.float64))
-    zoeppritz_all_angles(vp1, vs1, rho1, vp2, vs2, rho2, angles_rad, out)
+    zoeppritz_all_angles(vp1, vs1, rho1, vp2, vs2, rho2, angles_rad, out, bool(exact))

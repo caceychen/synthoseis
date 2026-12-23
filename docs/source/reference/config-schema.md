@@ -57,6 +57,7 @@ schema is enforced by `api.config.SimulationConfig` (Pydantic v2).
 | `ava_labels` | `bool` | `false` | Also write measured AVA class labels, Shuey intercept/gradient and closure AVA semantics to `<run>/ava/` (see below). Extra outputs only; all other volumes are unchanged. |
 | `ava_control` | `object` | off | Opt-in AVA target control: each oil/gas closure draws a target class and a recipe that sets its rock properties (see below). Needs `"project": "physical"`. |
 | `physical_rpm` | `object` | `{}` | Overrides of the `physical` rock-physics model parameters (see below). |
+| `zoeppritz_form` | `string` | `"legacy"` | `"exact"` uses the textbook Aki & Richards PP coefficient in the seismic kernel; `"legacy"` keeps the historical expression (`docs/zoeppritz-fix.md`). Changes all stacks when `"exact"`. |
 
 ### `fault_count_from_config`
 
@@ -122,10 +123,26 @@ additionally writes `ava_target_body`, `ava_target_interface`,
 used are logged under `ava_recipes`. Random draws come from a reserved seed
 stream, so runs without `ava_control` are unchanged.
 
+`ava_control.class_scheme` picks the class definitions used for recipe
+admission, the per-closure checks and the measured labels: `"legacy"`
+(default; GeoCrawler's near/far rules applied to Shuey A/B) or `"textbook"`
+(Rutherford & Williams 1989 with IIp and IV: II |A| ≤ 0.02 and B < 0;
+I A > 0.02, B < 0 without polarity reversal by 30°; IIp with reversal;
+III A < -0.02, B < 0; IV A < -0.02, B ≥ 0).
+
+Each jittered recipe is forward-modelled at its closure's top depth and
+redrawn (up to 20 times) if it misses; a closure with no hit gets no
+target. After the whole property build (incl. scaling factors) every recipe
+closure is re-checked on the final properties: `ava_target_certified` keeps a
+target only where at least half of the closure's columns show the target
+class at its top. **Use `ava_target_certified` as training truth.** Per
+closure results are logged under `ava_certification`.
+
 Validated at start-up: a non-empty class distribution, an RPM with recipe
 support (`physical`), and every requested class reachable by a recipe on that
-RPM. With default `physical` parameters only **III, IIp and IV** are reachable;
-I and II are rejected. Calibration and limits: `docs/ava-recipes-public-rpm.md`.
+RPM, class scheme and Zoeppritz form (the library holds recipes for several
+set-ups and a run uses those admitted on its own). Reachable classes are
+listed in `docs/ava-recipes-public-rpm.md`. Calibration and limits: `docs/ava-recipes-public-rpm.md`.
 
 ### `physical_rpm`
 
@@ -134,8 +151,13 @@ optional, defaults equal to the Rust model: `t_seabed` (4 °C), `t_gradient`
 (30 °C/km), `salinity` (0.035), `gas_gravity` (0.6), `oil_api` (32), `oil_gor`
 (100 L/L), `gas_saturation` / `oil_saturation` (0.8), `rho_w` (1.03),
 `water_depth_m` (default: the run's mean seabed depth), and `sand` /
-`shale` objects with `phi0`, `athy_c`, `k_m`, `mu_m`, `rho_m`, `phi_c`, `coord`.
-Unknown keys and out-of-range values are rejected.
+`shale` objects with `phi0`, `athy_c`, `k_m`, `mu_m`, `rho_m`, `phi_c`, `coord`,
+plus two model choices: `sand_frame` (`"soft"`, default = Rust, Dvorkin & Nur
+1996; or `"stiff"`, modified upper Hashin-Shtrikman, for consolidated sands)
+and `shale_vs` (`"frame"`, default = Rust; or `"mudrock"`, Castagna et al.
+1985 Vs = (Vp − 1360)/1.16). ρ, Vp and Vs of a voxel are computed at one
+depth (the jittered ρ depth), as in the Rust model, so each voxel is one
+consistent rock. Unknown keys and out-of-range values are rejected.
 
 ### Reproducibility and run metadata
 

@@ -406,8 +406,11 @@ def test_normalise_class_distribution_rejects_bad_input(bad):
 
 def test_normalise_ava_control_config_defaults_and_overrides():
     assert normalise_ava_control_config(None) == {
-        "enabled": False, "recipe_applied": False, "class_distribution": {}, "depth_overrides": [],
+        "enabled": False, "recipe_applied": False, "class_scheme": "legacy",
+        "class_distribution": {}, "depth_overrides": [],
     }
+    with pytest.raises(ValueError, match="class_scheme"):
+        normalise_ava_control_config({"class_scheme": "rw"})
     out = normalise_ava_control_config({
         "enabled": 1,
         "class_distribution": {"III": 3, "II": 1},
@@ -573,9 +576,8 @@ def test_recipe_library_covers_all_classes_and_known_values():
     assert set(AVA_V0_RECIPES) == {"I", "IIp", "II", "III", "IV"}
     r3 = AVA_V0_RECIPES["III"][0]
     assert (r3.mechanism, r3.fluid_type) == ("clean_gas", "gas")
-    r2 = AVA_V0_RECIPES["II"][0]
-    assert (r2.mechanism, r2.fluid_type, r2.porosity_shift) == ("transition_brine", "brine", 0.02)
-    assert [r.mechanism for r in AVA_V0_RECIPES["IIp"]] == ["near_critical_gas", "oil_iip"]
+    assert {(r.mechanism, r.fluid_type) for r in AVA_V0_RECIPES["II"]} == {("transition_brine", "brine")}
+    assert {r.mechanism for r in AVA_V0_RECIPES["IIp"]} == {"near_critical_gas", "oil_iip"}
     for recipes in AVA_V0_RECIPES.values():
         for recipe in recipes:
             assert recipe.mechanism in AVA_V0_MECHANISM_CODES
@@ -639,8 +641,8 @@ def test_sample_recipe_golden_draw_order_and_bounds():
 def test_depth_valid_recipes():
     assert get_depth_valid_recipes("III", 2000.0) == AVA_V0_RECIPES["III"]
     # near_critical_gas valid from 1200 m, oil_iip from 800 m
-    assert [r.mechanism for r in get_depth_valid_recipes("IIp", 1000.0)] == ["oil_iip"]
-    assert [r.mechanism for r in get_depth_valid_recipes("IIp", 2000.0)] == ["near_critical_gas", "oil_iip"]
+    assert {r.mechanism for r in get_depth_valid_recipes("IIp", 1000.0)} == {"oil_iip"}
+    assert {r.mechanism for r in get_depth_valid_recipes("IIp", 2000.0)} == {"near_critical_gas", "oil_iip"}
     # hard_gas (Class I) needs >= 1500 m: falls back to the full list when shallow
     assert get_depth_valid_recipes("I", 100.0) == AVA_V0_RECIPES["I"]
     assert get_depth_valid_recipes("I", 2000.0, rpm_name="WATM") == []

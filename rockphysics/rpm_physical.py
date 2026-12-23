@@ -101,6 +101,16 @@ class PhysicalParams:
     #: each column's own seabed).
     water_depth_m: float = 1000.0
 
+    #: Sand dry frame: "soft" (Dvorkin & Nur 1996 soft sand, = Rust default) or
+    #: "stiff" (stiff sand, modified *upper* Hashin-Shtrikman bound; Mavko et
+    #: al. 2009, Avseth et al. 2005) for consolidated / cemented sands.
+    sand_frame: str = "soft"
+    #: Shale Vs: "frame" (soft-sand frame, = Rust) or "mudrock" (Castagna et
+    #: al. 1985 mudrock line, Vs = (Vp - 1360) / 1.16 m/s, from the frame Vp).
+    shale_vs: str = "frame"
+
+    _CHOICES = {"sand_frame": ("soft", "stiff"), "shale_vs": ("frame", "mudrock")}
+
     #: (name, low, high) range checks, as in the Rust ``PhysParams::validate``.
     _RANGES = (
         ("t_seabed", 0.0, 25.0),
@@ -115,6 +125,9 @@ class PhysicalParams:
     )
 
     def validate(self):
+        for name, allowed in self._CHOICES.items():
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"physical_rpm {name} must be one of {allowed}, got {getattr(self, name)!r}")
         checks = list(self._RANGES) + [
             ("sand.phi0", 0.25, 0.6),
             ("sand.athy_c", 0.05, 1.0),
@@ -162,6 +175,8 @@ class PhysicalParams:
                 if bad:
                     raise ValueError(f"unknown physical_rpm.{key} keys {sorted(bad)}")
                 updates[key] = replace(getattr(params, key), **{k: float(v) for k, v in value.items()})
+            elif key in cls._CHOICES:
+                updates[key] = str(value)
             else:
                 updates[key] = float(value)
         return replace(params, **updates).validate()
@@ -273,6 +288,22 @@ def hertz_mindlin(k_m, mu_m, phi_c, n, p_gpa):
     return k, mu
 
 
+def stiff_sand_dry(k_m, mu_m, phi, phi_c, n, p_gpa):
+    """Dry moduli, stiff sand: modified upper Hashin-Shtrikman bound between
+    the Hertz-Mindlin pack at phi_c and the mineral (Mavko et al. 2009, 7.9)."""
+    khm, mhm = hertz_mindlin(k_m, mu_m, phi_c, n, p_gpa)
+    a = phi / phi_c
+    k = 1.0 / (a / (khm + 4.0 / 3.0 * mu_m) + (1.0 - a) / (k_m + 4.0 / 3.0 * mu_m)) - 4.0 / 3.0 * mu_m
+    z = mu_m / 6.0 * (9.0 * k_m + 8.0 * mu_m) / (k_m + 2.0 * mu_m)
+    mu = 1.0 / (a / (mhm + z) + (1.0 - a) / (mu_m + z)) - z
+    return k, mu
+
+
+def mudrock_vs(vp):
+    """Castagna et al. (1985) mudrock line, m/s."""
+    return (np.asarray(vp) - 1360.0) / 1.16
+
+
 def soft_sand_dry(k_m, mu_m, phi, phi_c, n, p_gpa):
     """Dry moduli, Dvorkin & Nur (1996) soft sand."""
     khm, mhm = hertz_mindlin(k_m, mu_m, phi_c, n, p_gpa)
@@ -332,12 +363,15 @@ def _end_member_raw(lith, fluid, z, params, saturation=None, porosity_shift=0.0)
         ro, ko = bw_oil(t, pp, params.oil_api, params.oil_gor, params.gas_gravity)
         rho_fl, k_fl = wood(s, ro, ko, rb, kb)
     k_fl = np.maximum(k_fl, 1e-4)
-    kd, md = soft_sand_dry(lith.k_m, lith.mu_m, phi, lith.phi_c, lith.coord, peff * 1e-3)
+    frame = stiff_sand_dry if (lith == params.sand and params.sand_frame == "stiff") else soft_sand_dry
+    kd, md = frame(lith.k_m, lith.mu_m, phi, lith.phi_c, lith.coord, peff * 1e-3)
     kd = np.clip(kd, 0.0, lith.k_m)
     md = np.clip(md, 0.0, lith.mu_m)
     ks = gassmann(kd, lith.k_m, k_fl, phi)
     rho_bulk = (1.0 - phi) * lith.rho_m + phi * rho_fl
     rho, vp, vs = elastic_from_moduli(ks, md, rho_bulk)
+    if lith == params.shale and params.shale_vs == "mudrock":
+        vs = np.clip(mudrock_vs(vp), 0.05 * vp, vp / np.sqrt(2.0))
     return rho, vp, vs, phi
 
 
@@ -386,12 +420,16 @@ class RPMPhysical(RPMABC):
         return tuple(a[inv].reshape(z.shape) for a in out)
 
     def _end_member_properties(self, lith, fluid, z_rho, z_vp, z_vs, saturation=None, porosity_shift=0.0):
-        same = z_rho is z_vp and z_vp is z_vs
-        p_rho = self._props(lith, fluid, z_rho, saturation, porosity_shift)
-        p_vp = p_rho if same else self._props(lith, fluid, z_vp, saturation, porosity_shift)
-        p_vs = p_rho if same else self._props(lith, fluid, z_vs, saturation, porosity_shift)
-        props = RockProperties(p_rho[0], p_vp[1], p_vs[2])
-        props.por = p_rho[3]
+        """One rock state per voxel: rho, vp and vs all come from ``z_rho``.
+
+        The pipeline jitters a separate depth for each property; evaluating
+        them at different depths would mix three rock states (and break the
+        Gassmann consistency of rho, vp, vs). Like the Rust model (one depth
+        per layer, the rho shift), only ``z_rho`` is used.
+        """
+        rho, vp, vs, phi = self._props(lith, fluid, z_rho, saturation, porosity_shift)
+        props = RockProperties(rho, vp, vs)
+        props.por = phi
         return props
 
     # Per-property depth functions required by RPMABC

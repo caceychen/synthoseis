@@ -756,6 +756,16 @@ class Parameters:
             raise ValueError(
                 f"ava_labels must be true or false, got {self.ava_labels!r}"
             )
+        # Zoeppritz form of the seismic kernel: "legacy" (default, the
+        # historical expression; Rust parity oracle) or "exact" (Aki &
+        # Richards 1980), see docs/zoeppritz-fix.md.
+        from datagenerator.ava import ZOEPPRITZ_FORMS
+
+        self.zoeppritz_form = d.get("zoeppritz_form", "legacy")
+        if self.zoeppritz_form not in ZOEPPRITZ_FORMS:
+            raise ValueError(
+                f"zoeppritz_form must be one of {ZOEPPRITZ_FORMS}, got {self.zoeppritz_form!r}"
+            )
         # Opt-in (default off): AVA target control. Each oil/gas closure draws
         # a target class from ava_control.class_distribution and a recipe from
         # datagenerator.ava.AVA_V0_RECIPES that overrides its rock properties.
@@ -795,12 +805,17 @@ class Parameters:
             requested = set(self.ava_control["class_distribution"])
             for override in self.ava_control["depth_overrides"]:
                 requested |= set(override["class_distribution"])
-            bad = unadmitted_ava_classes(rpm, requested)
+            bad = unadmitted_ava_classes(
+                rpm, requested,
+                zoeppritz_form=self.zoeppritz_form,
+                class_scheme=self.ava_control["class_scheme"],
+            )
             if bad:
                 raise ValueError(
                     f"ava_control requests AVA class(es) {bad} but no recipe reaches them on "
-                    f"the {self.project!r} rock physics; drop them from class_distribution "
-                    "(see docs/ava-recipes-public-rpm.md)"
+                    f"the {self.project!r} rock physics with class_scheme "
+                    f"{self.ava_control['class_scheme']!r}; drop them from class_distribution "
+                    "or change physical_rpm (see docs/ava-recipes-public-rpm.md)"
                 )
 
         _proj_basename = os.path.basename(os.path.normpath(self.project_folder))
