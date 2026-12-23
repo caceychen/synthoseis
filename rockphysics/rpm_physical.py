@@ -96,8 +96,9 @@ class PhysicalParams:
     oil_saturation: float = 0.8
     rho_w: float = 1.03  # pore-water density for pore pressure (g/cc)
     g: float = 9.81
-    #: Water depth (m) for pore pressure. The pipeline sets it to the mean
-    #: seabed depth of the run (the Rust model uses each column's own seabed).
+    #: Water depth (m) for pore pressure. Unless set in the config, the
+    #: pipeline sets it to the run's mean seabed depth (the Rust model uses
+    #: each column's own seabed).
     water_depth_m: float = 1000.0
 
     #: (name, low, high) range checks, as in the Rust ``PhysParams::validate``.
@@ -120,6 +121,14 @@ class PhysicalParams:
             ("shale.phi0", 0.4, 0.8),
             ("shale.athy_c", 0.1, 1.5),
         ]
+        for lith in ("sand", "shale"):
+            checks += [
+                (f"{lith}.k_m", 1.0, 100.0),
+                (f"{lith}.mu_m", 1.0, 100.0),
+                (f"{lith}.rho_m", 2.0, 3.5),
+                (f"{lith}.phi_c", 0.2, 0.8),
+                (f"{lith}.coord", 2.0, 20.0),
+            ]
         for name, lo, hi in checks:
             obj, attr = (self, name) if "." not in name else (getattr(self, name.split(".")[0]), name.split(".")[1])
             v = float(getattr(obj, attr))
@@ -127,6 +136,8 @@ class PhysicalParams:
                 raise ValueError(f"physical_rpm {name} must be in [{lo}, {hi}], got {v}")
         if self.shale.phi_c <= self.shale.phi0:
             raise ValueError("physical_rpm shale critical porosity must exceed shale.phi0")
+        if self.sand.phi_c <= 0.02:
+            raise ValueError("physical_rpm sand critical porosity too small")
         return self
 
     @classmethod
@@ -145,6 +156,8 @@ class PhysicalParams:
             if key not in known:
                 raise ValueError(f"unknown physical_rpm key {key!r}; known: {sorted(known)}")
             if key in ("sand", "shale"):
+                if not isinstance(value, dict):
+                    raise ValueError(f"physical_rpm.{key} must be an object, got {value!r}")
                 bad = set(value) - lith_fields
                 if bad:
                     raise ValueError(f"unknown physical_rpm.{key} keys {sorted(bad)}")
@@ -288,14 +301,14 @@ def elastic_from_moduli(k, mu, rho):
     return rho, np.sqrt((k + 4.0 / 3.0 * mu) / rho) * 1000.0, np.sqrt(mu / rho) * 1000.0
 
 
-def end_member(lith, fluid, z, params, saturation=None, porosity_shift=0.0):
+def _end_member_raw(lith, fluid, z, params, saturation=None, porosity_shift=0.0):
     """(rho, vp, vs, phi) of one end-member at burial depths ``z`` (m).
 
     ``saturation`` is the hydrocarbon saturation for ``fluid`` oil/gas (default:
     ``params.gas_saturation`` / ``params.oil_saturation``). ``porosity_shift``
     is added to the Athy porosity before the frame and Gassmann (clamped to the
     model's valid porosity range); effective pressure keeps the unshifted
-    compaction. Non-finite results fall back to brine sand, as in Rust.
+    compaction.
     """
     if fluid not in FLUIDS:
         raise ValueError(f"fluid must be one of {FLUIDS}, got {fluid!r}")
@@ -325,10 +338,20 @@ def end_member(lith, fluid, z, params, saturation=None, porosity_shift=0.0):
     ks = gassmann(kd, lith.k_m, k_fl, phi)
     rho_bulk = (1.0 - phi) * lith.rho_m + phi * rho_fl
     rho, vp, vs = elastic_from_moduli(ks, md, rho_bulk)
+    return rho, vp, vs, phi
 
+
+def end_member(lith, fluid, z, params, saturation=None, porosity_shift=0.0):
+    """(rho, vp, vs, phi) of one end-member at burial depths ``z`` (m).
+
+    See ``_end_member_raw``. Non-finite results fall back once to brine sand
+    at the same depth, as in Rust (no recursion).
+    """
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rho, vp, vs, phi = _end_member_raw(lith, fluid, z, params, saturation, porosity_shift)
     bad = ~(np.isfinite(rho) & np.isfinite(vp) & np.isfinite(vs) & (rho > 0) & (vp > 0) & (vs >= 0))
     if np.any(bad):
-        fb = end_member(params.sand, "brine", z, params)
+        fb = _end_member_raw(params.sand, "brine", z, params)
         rho, vp, vs, phi = (np.where(bad, f, v) for f, v in zip(fb, (rho, vp, vs, phi)))
     return rho, vp, vs, phi
 
@@ -346,9 +369,10 @@ class RPMPhysical(RPMABC):
 
     def __init__(self, cfg, *args, params=None, **kwargs):
         super().__init__(cfg, *args, **kwargs)
-        self.params = params if params is not None else PhysicalParams.from_config(
-            getattr(cfg, "physical_rpm", None)
-        )
+        overrides = getattr(cfg, "physical_rpm", None) or {}
+        self.params = params if params is not None else PhysicalParams.from_config(overrides)
+        #: True when the config fixes the water depth; the pipeline then keeps it.
+        self.water_depth_from_config = "water_depth_m" in overrides
 
     def set_water_depth(self, water_depth_m):
         """Set the water depth (m) used for pore pressure."""

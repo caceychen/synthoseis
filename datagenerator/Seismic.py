@@ -99,11 +99,12 @@ class SeismicVolume(Geomodel):
 
         """
         rpm = select_rpm(self.cfg)
-        if hasattr(rpm, "set_water_depth"):
-            # Pore pressure needs the water column; use the run's mean seabed (m).
+        if hasattr(rpm, "set_water_depth") and not rpm.water_depth_from_config:
+            # Pore pressure needs the water column: the run's mean seabed, in
+            # metres (faulted_depth_maps is in samples).
             seabed = np.asarray(self.faults.faulted_depth_maps[..., 0], dtype=np.float64)
             if np.any(np.isfinite(seabed)):
-                rpm.set_water_depth(float(np.nanmean(seabed)))
+                rpm.set_water_depth(float(np.nanmean(seabed)) * self.cfg.digi)
         self.build_property_models_randomised_depth(rpm, mixing_method=mixing_method)
 
     def bandlimit_volumes_wavelets(self, n_wavelets=10):
@@ -351,7 +352,7 @@ class SeismicVolume(Geomodel):
                 targets["ava_target_interface"], "label",
                 {**target_attrs, "description": "target AVA class at the top interface of each recipe closure"},
             )
-            volumes["ava_validity_body"] = (
+            volumes["ava_recipe_body"] = (
                 targets["ava_validity_body"], "label",
                 {"description": "1 inside closures that carry a recipe"},
             )
@@ -817,11 +818,6 @@ class SeismicVolume(Geomodel):
         mixed_properties.vs_ff = np.copy(mixed_properties.vs)
 
         ava_recipes_on = bool(getattr(self.cfg, "ava_control", {}).get("enabled"))
-        if ava_recipes_on:
-            # Pure-shale properties, so recipe sands are re-mixed with shale.
-            mixed_properties.shale_rho = np.zeros_like(lith)
-            mixed_properties.shale_vp = np.zeros_like(lith)
-            mixed_properties.shale_vs = np.zeros_like(lith)
 
         delta_z_lyrs = []
         delta_z_shales = []
@@ -1116,7 +1112,7 @@ class SeismicVolume(Geomodel):
 
         # AVA target control (opt-in): recipe closures get recipe rock properties
         if ava_recipes_on:
-            self.apply_ava_recipes(rpm, mixed_properties, depth, net_to_gross)
+            self.apply_ava_recipes(rpm, mixed_properties, depth, net_to_gross, mixing_method)
 
         # overwrite rho, vp, vs for salt if required
         if self.cfg.include_salt:
@@ -1171,7 +1167,7 @@ class SeismicVolume(Geomodel):
         if self.cfg.model_qc_volumes:
             self.write_property_volumes_to_disk()
 
-    def apply_ava_recipes(self, rpm, props, depth, net_to_gross):
+    def apply_ava_recipes(self, rpm, props, depth, net_to_gross, mixing_method="inv_vel"):
         """Assign an AVA target class and recipe to each oil/gas closure and
         override its rock properties (opt-in ``ava_control.enabled``).
 
@@ -1201,11 +1197,15 @@ class SeismicVolume(Geomodel):
             rng=default_rng(self.cfg.ava_ss),
             digi=self.cfg.digi,
             recipes=AVA_V0_RECIPES,
+            depth_bml=depth,
         )
+        # *_ff hold the pure shale (sands never write them), so recipe sands
+        # are re-mixed with shale, not with the already-mixed sand.
         shale = ElasticProperties3D()
-        shale.rho, shale.vp, shale.vs = props.shale_rho, props.shale_vp, props.shale_vs
+        shale.rho, shale.vp, shale.vs = props.rho_ff, props.vp_ff, props.vs_ff
         counts = apply_v0_recipes_to_cube(
-            props, closure_ids, assignments, rpm, depth, net_to_gross, shale
+            props, closure_ids, assignments, rpm, depth, net_to_gross, shale,
+            mixing_method=mixing_method,
         )
         self.ava_targets = {
             "ava_target_body": target_body,
@@ -1279,10 +1279,6 @@ class SeismicVolume(Geomodel):
         props.vp_ff[i, j, k] = shales.vp  # * _ng
         props.vs[i, j, k] = shales.vs  # * _ng
         props.vs_ff[i, j, k] = shales.vs  # * _ng
-        if hasattr(props, "shale_rho"):
-            props.shale_rho[i, j, k] = shales.rho
-            props.shale_vp[i, j, k] = shales.vp
-            props.shale_vs[i, j, k] = shales.vs
         # props.sum_net[i, j, k] = _ng
 
         if self.cfg.verbose and z > self.first_random_lyr:

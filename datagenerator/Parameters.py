@@ -767,7 +767,9 @@ class Parameters:
             raise ValueError(f"ava_control must be an object, got {raw_ava_control!r}")
         self.ava_control = normalise_ava_control_config(raw_ava_control)
         if self.ava_control["enabled"]:
-            if not self.ava_control["class_distribution"] and not self.ava_control["depth_overrides"]:
+            if not self.ava_control["class_distribution"] and not any(
+                o["class_distribution"] for o in self.ava_control["depth_overrides"]
+            ):
                 raise ValueError("ava_control.enabled needs a non-empty class_distribution")
             self.ava_control["recipe_applied"] = True
         # Optional overrides of the "physical" RPM parameters

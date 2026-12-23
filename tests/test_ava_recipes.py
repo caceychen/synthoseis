@@ -65,18 +65,18 @@ def test_cube_override_touches_only_recipe_closures(rpm):
                                 ("rho_ff", 2.3), ("vp_ff", 3000.0), ("vs_ff", 1500.0))})
     shale = SimpleNamespace(rho=props.rho.copy(), vp=props.vp.copy(), vs=props.vs.copy())
     labels = np.zeros(shape, np.int32)
-    labels[1, 1, 4:6] = 1
+    labels[1, 1, 3:6] = 1
+    ng = np.ones(shape, np.float32)
+    ng[1, 1, 5] = 0.0  # a pure-shale voxel inside the closure stays as it is
     recipe = AVARecipe("IV", "soft_gas", "gas", gas_saturation=0.9, shale_vp_factor=1.1)
     depth = np.full(shape, 2000.0)
-    counts = apply_v0_recipes_to_cube(props, labels, {1: recipe}, rpm, depth,
-                                      np.ones(shape, np.float32), shale)
+    counts = apply_v0_recipes_to_cube(props, labels, {1: recipe}, rpm, depth, ng, shale)
     assert counts == {1: 2}
-    changed = props.vp != 3000.0
-    expected = labels > 0
-    expected[1, 1, 3] = True  # overlying shale scaled by shale_vp_factor
-    np.testing.assert_array_equal(changed, expected)
-    assert props.vp[1, 1, 3] == pytest.approx(3300.0)
-    np.testing.assert_array_equal(props.vp_ff[labels > 0], props.vp[labels > 0])
+    expected = (labels > 0) & (ng > 0)
+    expected[1, 1, 2] = True  # overlying shale scaled by shale_vp_factor
+    np.testing.assert_array_equal(props.vp != 3000.0, expected)
+    assert props.vp[1, 1, 2] == pytest.approx(3300.0)
+    assert np.all(props.vp_ff == 3000.0)  # *_ff (pure shale) untouched
 
 
 def _config(tmp_path, **overrides):
@@ -138,3 +138,23 @@ def test_pipeline_applies_recipes_and_writes_targets(tmp_path):
     closure_id = xr.open_zarr(f"{work}/ava/ava_closure_id.zarr")["label"].values
     assert set(np.unique(target)) <= {0, 4, 5} and target.max() > 0
     np.testing.assert_array_equal(target > 0, closure_id > 0)
+
+
+def test_pipeline_water_depth_is_seabed_in_metres(monkeypatch):
+    """faulted_depth_maps is in samples; the RPM needs metres."""
+    import datagenerator.Seismic as seismic
+
+    rpm = RPMPhysical(SimpleNamespace())
+    monkeypatch.setattr(seismic, "select_rpm", lambda cfg: rpm)
+    stub = SimpleNamespace(
+        cfg=SimpleNamespace(digi=4),
+        faults=SimpleNamespace(faulted_depth_maps=np.full((2, 2, 3), 250.0)),
+        build_property_models_randomised_depth=lambda *a, **k: None,
+    )
+    seismic.SeismicVolume.build_elastic_properties(stub)
+    assert rpm.params.water_depth_m == 1000.0
+
+    fixed = RPMPhysical(SimpleNamespace(physical_rpm={"water_depth_m": 300.0}))
+    monkeypatch.setattr(seismic, "select_rpm", lambda cfg: fixed)
+    seismic.SeismicVolume.build_elastic_properties(stub)
+    assert fixed.params.water_depth_m == 300.0  # user value kept

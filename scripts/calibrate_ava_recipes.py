@@ -9,12 +9,13 @@ free parameters inside the ``AVARecipe`` admission bounds:
 * ``shale_vp_factor``  0.80 .. 1.20 (step 0.02)
 
 A candidate must hit its target class at every admission depth
-(``AVA_V0_CALIBRATION_DEPTHS_M``). Admitted candidates are ranked by their
-*robust hit rate*: the fraction of ``N_JITTER`` jittered copies
-(``sample_recipe``, the same jitter the pipeline applies per closure) that
-hit the target at depths every 250 m across the mechanism's
-``DEPTH_RANGES_V0`` window. Ties go to the candidate closest to neutral
-(small shift, factor near 1).
+(``AVA_V0_CALIBRATION_DEPTHS_M``). The ``SHORTLIST`` most neutral admitted
+candidates (small shift, factor near 1) are scored on ``N_JITTER`` jittered
+copies (``sample_recipe``, the jitter the pipeline applies per closure) at
+depths every 250 m across the mechanism's ``DEPTH_RANGES_V0`` window, and the
+best *pooled* hit rate wins. The CSV reports three rates: pooled
+(``robust_hit_rate``), the worst single depth (``worst_depth_hit_rate``) and
+the share of copies that hit at every depth (``whole_window_hit_rate``).
 
 Usage::
 
@@ -52,6 +53,9 @@ from rockphysics.rpm_physical import RPMPhysical  # noqa: E402
 CSV_PATH = ROOT / "config" / "benchmarks" / "ava_calibration_physical.csv"
 N_JITTER = 40
 SEED = 20261223
+#: Admitted candidates scored for robustness, most neutral first (keeps the
+#: search to minutes); the pick is the best of this shortlist, not a global optimum.
+SHORTLIST = 60
 
 
 def _candidates(base: AVARecipe):
@@ -77,12 +81,15 @@ def _window_depths(mechanism):
     return np.arange(lo, hi + 1.0, 250.0)
 
 
-def robust_hit_rate(recipe, rpm, rng):
+def jitter_hits(recipe, rpm, rng):
+    """Boolean (N_JITTER, n_depths) hit matrix of jittered copies over the window."""
     depths = _window_depths(recipe.mechanism)
-    hits = []
-    for _ in range(N_JITTER):
-        hits.extend(_hits(sample_recipe(rng, recipe), rpm, depths))
-    return float(np.mean(hits))
+    return np.array([_hits(sample_recipe(rng, recipe), rpm, depths) for _ in range(N_JITTER)])
+
+
+def robust_hit_rate(recipe, rpm, rng):
+    """Pooled share of (jittered copy, depth) pairs that hit the class."""
+    return float(jitter_hits(recipe, rpm, rng).mean())
 
 
 def calibrate(rpm):
@@ -93,10 +100,12 @@ def calibrate(rpm):
             best, best_score = None, -1.0
             # Score only a neutral-first shortlist so the search stays fast.
             admitted.sort(key=lambda c: (abs(c.porosity_shift) + abs(c.shale_vp_factor - 1.0)))
-            for cand in admitted[:60]:
-                score = robust_hit_rate(cand, rpm, np.random.default_rng(SEED))
+            best_hits = None
+            for cand in admitted[:SHORTLIST]:
+                hits = jitter_hits(cand, rpm, np.random.default_rng(SEED))
+                score = float(hits.mean())
                 if score > best_score + 1e-12:
-                    best, best_score = cand, score
+                    best, best_score, best_hits = cand, score, hits
             rows.append({
                 "target_class": target_class,
                 "mechanism": base.mechanism,
@@ -107,6 +116,8 @@ def calibrate(rpm):
                 "oil_saturation": None if best is None else best.oil_saturation,
                 "shale_vp_factor": None if best is None else best.shale_vp_factor,
                 "robust_hit_rate": None if best is None else round(best_score, 3),
+                "worst_depth_hit_rate": None if best is None else round(float(best_hits.mean(axis=0).min()), 3),
+                "whole_window_hit_rate": None if best is None else round(float(best_hits.all(axis=1).mean()), 3),
                 "window_m": "-".join(str(int(x)) for x in DEPTH_RANGES_V0.get(base.mechanism, ())),
             })
     return rows

@@ -19,7 +19,8 @@ is such an RPM, and ``AVA_V0_RECIPES`` is calibrated against it (see
 ``docs/ava-recipes-public-rpm.md``). Recipes drive rock properties only with
 ``ava_control.enabled`` (off by default).
 
-Nothing in this module is imported by the default pipeline path.
+``Parameters`` imports this module to normalise ``ava_control``; the label
+and recipe functions only run when ``ava_labels`` / ``ava_control`` are on.
 
 Class encoding used throughout (``AVA_CLASS_CODES``)::
 
@@ -264,7 +265,7 @@ def _draw_target_ava_label(rng, class_distribution):
 
 
 def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=None, digi=1,
-                              recipes=None):
+                              recipes=None, depth_bml=None):
     """Build AVA semantic labels, optionally with per-closure target classes.
 
     Returns ``(interface_top, ava_target_interface, ava_target_body,
@@ -279,7 +280,11 @@ def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=
     and ``recipe_applied`` set; otherwise target arrays stay zero-filled so
     baseline output cannot be mistaken for target control. Each closure's
     class is drawn from ``rng`` using the class distribution selected by the
-    closure's top depth (``k_min * digi``) against ``depth_overrides``.
+    closure's top depth against ``depth_overrides``: ``k_min * digi`` (depth
+    from the cube top), or, when ``depth_bml`` (a depth-below-mudline cube in
+    metres) is given, the closure's shallowest ``depth_bml``. With
+    ``depth_bml``, recipes are also limited to those whose ``DEPTH_RANGES_V0``
+    window contains that depth (``get_depth_valid_recipes``).
     """
     interface_top, ava_target_interface, ava_target_body, ava_validity_body = build_baseline_ava_semantic_labels(
         oil_closures, gas_closures
@@ -320,7 +325,10 @@ def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=
             if not np.any(closure_mask):
                 continue
 
-            top_depth = float(np.min(np.where(closure_mask)[2]) * digi)
+            if depth_bml is None:
+                top_depth = float(np.min(np.where(closure_mask)[2]) * digi)
+            else:
+                top_depth = float(np.min(np.asarray(depth_bml)[closure_mask]))
             class_distribution = _select_ava_distribution(ava_control, top_depth)
             target_label = _draw_target_ava_label(rng, class_distribution)
             if target_label == 0:
@@ -338,6 +346,8 @@ def build_ava_semantic_labels(oil_closures, gas_closures, ava_control=None, rng=
             if want_recipes:
                 canonical_class = _CODE_TO_CANONICAL_NAME.get(int(target_label))
                 recipe_list = recipes.get(canonical_class) if canonical_class else None
+                if recipe_list and depth_bml is not None:
+                    recipe_list = [r for r in recipe_list if _recipe_depth_valid(r, top_depth)] or recipe_list
                 if recipe_list:
                     base_recipe = recipe_list[int(rng.integers(len(recipe_list)))]
                     recipe = sample_recipe(rng, base_recipe)
@@ -858,57 +868,73 @@ def admit_v0_recipe(recipe, rpm, depths=AVA_V0_CALIBRATION_DEPTHS_M):
     return [forward_model_recipe_at_depth(recipe, d, rpm) for d in depths]
 
 
-def apply_v0_recipe_to_voxels(rpm, recipe, z, shale_rho, shale_vp, shale_vs, net_to_gross):
+def apply_v0_recipe_to_voxels(rpm, recipe, z, shale_rho, shale_vp, shale_vs, net_to_gross,
+                              mixing_method="inv_vel"):
     """Recipe-driven (rho, vp, vs) for voxels at depths ``z``.
 
-    The recipe sand is mixed with the voxels' existing shale properties
-    (``shale_vp`` / ``shale_vs`` scaled by ``recipe.shale_vp_factor``) by
-    net-to-gross with inverse-velocity mixing, the pipeline default
-    (``EndMemberMixing.inverse_velocity_mixing``). Returns float32 arrays.
+    The recipe sand is mixed with the voxels' shale (``shale_vp`` /
+    ``shale_vs`` scaled by ``recipe.shale_vp_factor``) by net-to-gross with
+    the run's mixing method (``EndMemberMixing``, as ``Seismic.calculate_sands``).
+    Returns float32 arrays.
     """
+    from rockphysics.RockPropertyModels import EndMemberMixing, RockProperties
+
     if not isinstance(recipe, AVARecipe):
         raise TypeError(f"apply_v0_recipe_to_voxels expects AVARecipe, got {type(recipe)!r}")
-    sand_rho, sand_vp, sand_vs = recipe_sand_properties(rpm, recipe, z)
-    ng = np.asarray(net_to_gross, dtype=np.float64)
-    shale_rho = np.asarray(shale_rho, dtype=np.float64)
-    shale_vp = np.asarray(shale_vp, dtype=np.float64) * recipe.shale_vp_factor
-    shale_vs = np.asarray(shale_vs, dtype=np.float64) * recipe.shale_vp_factor
-    rho = shale_rho * (1.0 - ng) + sand_rho * ng
-    vp = 1.0 / ((1.0 - ng) / shale_vp + ng / sand_vp)
-    vs = 1.0 / ((1.0 - ng) / shale_vs + ng / sand_vs)
-    return rho.astype(np.float32), vp.astype(np.float32), vs.astype(np.float32)
+    sand = RockProperties(*recipe_sand_properties(rpm, recipe, z))
+    shale = RockProperties(
+        np.asarray(shale_rho, dtype=np.float64),
+        np.asarray(shale_vp, dtype=np.float64) * recipe.shale_vp_factor,
+        np.asarray(shale_vs, dtype=np.float64) * recipe.shale_vp_factor,
+    )
+    mix = EndMemberMixing(shale, sand, np.asarray(net_to_gross, dtype=np.float64))
+    if mixing_method == "inv_vel":
+        mix.inverse_velocity_mixing()
+    else:
+        mix.backus_moduli_mixing()
+    return (np.asarray(mix.rho, np.float32), np.asarray(mix.vp, np.float32),
+            np.asarray(mix.vs, np.float32))
 
 
 def apply_v0_recipes_to_cube(props, closure_id_labels, closure_ava_assignments, rpm,
-                             depth, net_to_gross, shale_props):
-    """Override ``props.rho/vp/vs`` (and ``*_ff``) inside each recipe closure.
+                             depth, net_to_gross, shale_props, mixing_method="inv_vel"):
+    """Override ``props.rho/vp/vs`` at the sand voxels (``net_to_gross > 0``)
+    of each recipe closure.
 
     ``shale_props`` holds the voxels' pure shale properties (``rho``, ``vp``,
-    ``vs`` arrays shaped like the cube) so the recipe sand is re-mixed with
-    shale rather than with the already-mixed sand. Where the recipe scales
-    the shale (``shale_vp_factor != 1``), the shale voxel directly above the
+    ``vs`` cubes; the pipeline passes the ``*_ff`` volumes, which only ever
+    hold shale) so the recipe sand is re-mixed with shale. ``*_ff`` is left
+    alone. Where ``shale_vp_factor != 1``, the shale voxel directly above the
     top of each closure column is scaled too, so the top interface sees the
-    change. Returns ``{closure_id: voxel_count}``.
+    change (a one-sample caprock, kept from geocrawler). Returns
+    ``{closure_id: voxel_count}``.
     """
+    from scipy import ndimage
+
     if not closure_ava_assignments or closure_id_labels is None:
         return {}
     labels = np.asarray(closure_id_labels)
+    ng_all = np.asarray(net_to_gross)
+    boxes = ndimage.find_objects(labels)
     counts = {}
     for closure_id, recipe in closure_ava_assignments.items():
-        i, j, k = np.where(labels == int(closure_id))
-        if i.size == 0:
+        cid = int(closure_id)
+        if cid < 1 or cid > len(boxes) or boxes[cid - 1] is None:
             continue
+        box = boxes[cid - 1]
+        li, lj, lk = np.where((labels[box] == cid) & (ng_all[box] > 0))
+        if li.size == 0:
+            continue
+        i, j, k = li + box[0].start, lj + box[1].start, lk + box[2].start
         rho, vp, vs = apply_v0_recipe_to_voxels(
             rpm, recipe, depth[i, j, k],
             shale_props.rho[i, j, k], shale_props.vp[i, j, k], shale_props.vs[i, j, k],
-            net_to_gross[i, j, k],
+            ng_all[i, j, k], mixing_method=mixing_method,
         )
-        for name, values in (("rho", rho), ("vp", vp), ("vs", vs)):
-            getattr(props, name)[i, j, k] = values
-            ff = getattr(props, f"{name}_ff", None)
-            if ff is not None:
-                ff[i, j, k] = values
-        counts[int(closure_id)] = int(i.size)
+        props.rho[i, j, k] = rho
+        props.vp[i, j, k] = vp
+        props.vs[i, j, k] = vs
+        counts[cid] = int(i.size)
 
         if recipe.shale_vp_factor != 1.0:
             cols = np.stack([i, j], axis=1)
@@ -917,8 +943,8 @@ def apply_v0_recipes_to_cube(props, closure_id_labels, closure_ava_assignments, 
             np.minimum.at(k_top, inv.ravel(), k)
             keep = k_top > 0
             ci, cj, ck = uniq[keep, 0], uniq[keep, 1], k_top[keep] - 1
-            above_in_closure = labels[ci, cj, ck] > 0
-            ci, cj, ck = ci[~above_in_closure], cj[~above_in_closure], ck[~above_in_closure]
+            outside = labels[ci, cj, ck] == 0
+            ci, cj, ck = ci[outside], cj[outside], ck[outside]
             props.vp[ci, cj, ck] *= np.float32(recipe.shale_vp_factor)
             props.vs[ci, cj, ck] *= np.float32(recipe.shale_vp_factor)
     return counts

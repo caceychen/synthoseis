@@ -99,3 +99,10 @@ def test_selected_by_project_physical():
     assert isinstance(rpm, RPMPhysical)
     trends = rpm.create_1d_trends(z=np.array([500.0, 2000.0]), store_in_hdf=False)
     assert trends["shale_vp"][1] == pytest.approx(3006.56, abs=0.1)  # spec target ~3000 m/s at 2 km
+
+
+def test_bad_lithology_overrides_are_rejected():
+    with pytest.raises(ValueError, match="sand.coord"):
+        _rpm(sand={"coord": 0.0})
+    with pytest.raises(ValueError, match="must be an object"):
+        _rpm(sand=0.45)

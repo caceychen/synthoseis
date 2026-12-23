@@ -112,11 +112,13 @@ off.
 
 Each oil/gas closure draws a target class from `class_distribution` (weights,
 normalised; the first matching `depth_overrides` entry, by closure top depth,
-wins) and a jittered recipe from `datagenerator.ava.AVA_V0_RECIPES`. The
+wins; depth is below mudline) and a jittered recipe from `datagenerator.ava.AVA_V0_RECIPES`. The
 recipe's porosity shift, hydrocarbon saturation and overlying-shale Vp factor
-replace the closure's sand properties. The run additionally writes
-`ava_target_body`, `ava_target_interface`, `ava_mechanism_body` and
-`ava_closure_id` to `<run>/ava/` (plus the `ava_labels` stores); the recipes
+replace the closure's sand properties (sand voxels only). With depth measured
+below mudline, recipes are limited to their mechanism's depth window. The run
+additionally writes `ava_target_body`, `ava_target_interface`,
+`ava_mechanism_body`, `ava_recipe_body` and `ava_closure_id` to `<run>/ava/`
+(plus the `ava_labels` stores); the recipes
 used are logged under `ava_recipes`. Random draws come from a reserved seed
 stream, so runs without `ava_control` are unchanged.
 
@@ -131,7 +133,7 @@ Parameters of `"project": "physical"` (`rockphysics/rpm_physical.py`), all
 optional, defaults equal to the Rust model: `t_seabed` (4 °C), `t_gradient`
 (30 °C/km), `salinity` (0.035), `gas_gravity` (0.6), `oil_api` (32), `oil_gor`
 (100 L/L), `gas_saturation` / `oil_saturation` (0.8), `rho_w` (1.03),
-`water_depth_m` (set by the pipeline to the mean seabed depth), and `sand` /
+`water_depth_m` (default: the run's mean seabed depth), and `sand` /
 `shale` objects with `phi0`, `athy_c`, `k_m`, `mu_m`, `rho_m`, `phi_c`, `coord`.
 Unknown keys and out-of-range values are rejected.
 
