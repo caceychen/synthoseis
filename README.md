@@ -15,6 +15,11 @@ Such training data should be plentiful, cover a diverse range of subsurface scen
 
 Read our documentation: https://sede-open.github.io/synthoseis/datagenerator.html
 
+GeoCrawler merge (this fork): capabilities, what was and was not carried over,
+and how to test — [docs/geocrawler-migration-status.md](docs/geocrawler-migration-status.md).
+Public rock physics and AVA target control, decisions and open suggestions —
+[docs/ava-recipes-public-rpm.md](docs/ava-recipes-public-rpm.md).
+
 ## Installation
 
 Install with [uv](https://docs.astral.sh/uv/) (recommended). Dependencies are declared in `pyproject.toml` / `uv.lock` — there is no `environment.yml`.
