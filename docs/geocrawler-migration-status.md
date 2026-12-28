@@ -21,7 +21,8 @@ with none of the GeoCrawler changes.
 | Seismic | Zoeppritz angle stacks, noise, bandpass, augmentation, angle gathers |
 | Entry points | `main.py -c config`, `main.py --recipe recipe.yaml`, wedge model (`datagenerator/wedge.py`) |
 | Outputs | Zarr volumes with seed/config provenance |
-| Dashboard | Configure (inline validation), launch, live logs, slice viewer, run review / compare, physics + geometry previews |
+| Dashboard | One Design & Generate page (inputs grouped by result, live previews, Generate with the same seed), live logs, Results viewer showing the inputs and drawn values behind each output, run review / compare |
+| Pre-stack gathers | Opt-in `angle_gathers` (`seismic/angle_gather_<stamp>.zarr`), same elastic model, noise and filter as the stacks |
 
 The Rust engine does its own pipeline (incl. time axis, partial voxels,
 physical rock physics, multi-worker, MDIO output) via
@@ -97,10 +98,17 @@ Found during the live check:
 
 - `config/example.json` could not be submitted to the API as is:
   `sand_on_sand_closures` (read by no code) was removed; `angle_gathers` is
-  still rejected by `api.config.SimulationConfig` on this branch (the
-  angle-gather API work in progress adds it).
+  now part of the API schema, so the file validates.
 - The dashboard manifest skipped `<run>/ava/`; fixed (`scripts/generate_manifest.py`,
   `tests/test_manifest_ava.py`).
+
+## Known issues
+
+- Angle-stack noise mixing passes incident angles in degrees to a function
+  expecting radians (`Seismic.add_weighted_noise`). Fixing it changes every
+  default stack, so it is not fixed; the pre-stack gathers use radians.
+- Rust golden `zoeppritz_fix::legacy_zoeppritz_reproduces_master_33a3a93`
+  fails (also on the base; `rust/Cargo.lock` not committed).
 
 ## Open decisions
 
