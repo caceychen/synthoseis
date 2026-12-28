@@ -212,15 +212,6 @@ export interface AvoResponse {
   units: Record<string, string>;
 }
 
-export interface WaveletResponse {
-  kind: string;
-  peak_hz: number;
-  digi_ms: number;
-  time_ms: number[];
-  amplitude: number[];
-  spectrum: { frequency_hz: number[]; amplitude: number[] };
-}
-
 export interface WedgeRequest {
   rpm?: string | null;
   depth_m?: number;
@@ -233,6 +224,61 @@ export interface WedgeRequest {
   reservoir_top_sample?: number;
   digi?: number;
   wavelet_hz?: number;
+  /** When all three are set the wedge uses the pipeline bandpass instead of a Ricker wavelet. */
+  bandwidth_low?: number[];
+  bandwidth_high?: number[];
+  bandwidth_ord?: number;
+}
+
+export interface BandpassRequest {
+  bandwidth_low: number[];
+  bandwidth_high: number[];
+  bandwidth_ord: number;
+  digi: number;
+}
+
+export interface BandpassCase {
+  low_hz: number;
+  high_hz: number;
+  time_ms: number[];
+  amplitude: number[];
+  frequency_hz: number[];
+  gain: number[];
+}
+
+export interface BandpassResponse {
+  order: number;
+  digi_ms: number;
+  nyquist_hz: number;
+  cases: Record<"widest" | "typical" | "narrowest", BandpassCase>;
+  description: string;
+}
+
+export interface GatherRequest {
+  rpm: string;
+  depth_m: number;
+  fluid: "gas" | "oil" | "brine";
+  thickness_ms: number;
+  angle_min: number;
+  angle_max: number;
+  angle_step: number;
+  bandwidth_low: number[];
+  bandwidth_high: number[];
+  bandwidth_ord: number;
+  digi: number;
+}
+
+export interface GatherResponse {
+  angles_deg: number[];
+  time_ms: number[];
+  /** [angle][sample] */
+  traces: number[][];
+  rc_top: number[];
+  rc_base: number[];
+  thickness_ms: number;
+  reservoir_top_ms: number;
+  layers: Record<"upper_shale" | "reservoir" | "lower_shale", ElasticLayer>;
+  layer_source: string;
 }
 
 export interface WedgeResponse {

@@ -9,9 +9,8 @@ It talks to the FastAPI backend in `api/` (contract for the review features:
 
 | Route | Page | What it shows |
 |-------|------|---------------|
-| `#/` | Viewer | Runs found in a project folder (manifest) → slice viewer |
-| `#/launch` | Configure & Launch | Run config form with live per-field validation (`/api/config/validate`), ranges from `/api/config/ranges`, optional seed; Launch disabled while errors exist |
-| `#/preview` | Preview | RPM trends, AVO crossplot with reference classes, wavelet; **3-D geometry** (background job with status, elapsed time, cancel, explicit failure/timeout) **or** **wedge** gather (radio-style, active model tagged) |
+| `#/` | Design & Generate | Inputs grouped by result (geology, traps, rock properties, angle stacks, pre-stack gathers), each with a live preview from exactly those inputs (`/api/preview/*`; geometry is a background job with the run's seed); per-field validation; one **Generate** button submits the same config and seed. `#/launch` and `#/preview` open this page too |
+| `#/results` | Results | Runs found in a project folder (manifest) → slice viewer; the Parameters tab lists only the inputs and drawn values behind the selected output; gathers get a gather display |
 | `#/runs` | Runs | Status badges, exit codes, failed-run error line + log tail, Review link, pick two runs to compare |
 | `#/runs/:id/review` | Run review | Status/error banner, seed + source, key and realised parameters, QC plots, arrays, slice explorer |
 | `#/compare?a=&b=` | Compare | Parameter diff (changed only / all), realised diff, the same slice from both runs with a shared colour range |
@@ -57,11 +56,17 @@ webapp/
       RunReview.tsx        – one-page run review (/summary)
       RunCompare.tsx       – two-run comparison (/compare)
       RunsPanel.tsx        – run table with status/errors
-      LaunchPanel.tsx      – configure + launch with inline validation
-      PreviewPanel.tsx     – Preview tab (PhysicsPreview, GeometryPreview, WedgePreview)
+      DesignPanel.tsx      – Design & Generate page (inputs per result, live previews, Generate)
+      resultInputs.ts      – which config inputs / drawn values produce which result (shared table)
+      volumeParameters.ts  – parameters behind one output volume (uses resultInputs)
+      GeometryPreview.tsx  – geometry preview job (auto-run from the design inputs)
+      PhysicsPreview.tsx   – RPM trend and AVO charts
+      WedgePreview.tsx     – wedge chart
+      SeismicCharts.tsx    – bandpass filter and angle gather charts
+      GatherViewer.tsx     – gather display for 4-D angle gather stores
       VolumeSelector.tsx   – Blueprint Select2 grouped by subdir
       ColormapSelector.tsx – colormap picker (default `seismics`) with a Reverse toggle
-      MetadataPanel.tsx    – Parameters + Volumes metadata tabs
+      MetadataPanel.tsx    – parameters used by the selected volume + Volumes metadata tabs
 ```
 
 ---
@@ -105,7 +110,8 @@ python scripts/generate_manifest.py \
 - Matches subdirectories named `seismic__<datestamp>_<run_id>/`
 - For each run, scans `seismic/`, `geology/`, `horizons/`, `closures/` and root-level QC stores (`*.zarr`)
 - Opens each store with `zarr.open_consolidated(path, zarr_format=3)` + `xr.open_zarr(path)` to extract variable name, shape, dtype, dims, chunks, compressor, and attrs
-- Reads `parameters.db` (SQLite, table `model_parameters`) for key/value run parameters
+- Reads `parameters.db` (SQLite, table `model_parameters`: the pipeline's one-row table, or key/value rows) for the run's drawn and measured parameters
+- Reads the run config and seed stamped into the stores' attributes (`config`, `seed`)
 - Writes `manifest.json` as a JSON array of run entries
 - Missing `parameters.db` → `parameters: {}` (warning logged, no crash)
 - Corrupted/unreadable zarr stores are skipped with a warning

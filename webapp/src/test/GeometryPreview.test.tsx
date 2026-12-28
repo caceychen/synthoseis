@@ -27,7 +27,7 @@ vi.mock("../api/client", async (importOriginal) => ({
   cancelGeometryPreview: (...a: unknown[]) => api.cancel(...a),
 }));
 
-import GeometryPreview, { POLL_MS } from "../components/GeometryPreview";
+import GeometryPreview, { AUTO_RUN_DELAY_MS, POLL_MS } from "../components/GeometryPreview";
 import { ApiError } from "../api/client";
 
 const job = (over: Partial<GeometryJob>): GeometryJob => ({
@@ -243,5 +243,22 @@ describe("GeometryPreview", () => {
     await waitFor(() => expect(screen.getByLabelText("Job status")).toHaveTextContent("complete"));
     unmount();
     expect(api.cancel).not.toHaveBeenCalled();
+  });
+
+  it("auto mode restarts the preview with the given geometry and seed when they change", async () => {
+    api.start.mockResolvedValueOnce(job({ status: "running", elapsed_s: 1 })).mockResolvedValueOnce(job({ job_id: "j2" }));
+    api.get.mockResolvedValue(job({ status: "running", elapsed_s: 2 }));
+    api.cancel.mockResolvedValue(job({ status: "cancelled" }));
+    const { rerender } = render(<GeometryPreview geometry={{ thickness_min: 2 }} seed={11} autoRun />);
+    expect(screen.queryByLabelText("Preview seed")).toBeNull(); // the run's seed is used
+    expect(api.start).not.toHaveBeenCalled();
+    await tick(AUTO_RUN_DELAY_MS);
+    expect(api.start).toHaveBeenLastCalledWith(expect.objectContaining({ geometry: { thickness_min: 2 }, seed: 11 }));
+
+    rerender(<GeometryPreview geometry={{ thickness_min: 3 }} seed={11} autoRun />);
+    await tick(AUTO_RUN_DELAY_MS);
+    expect(api.cancel).toHaveBeenCalledWith("j1");
+    expect(api.start).toHaveBeenCalledTimes(2);
+    expect(api.start).toHaveBeenLastCalledWith(expect.objectContaining({ geometry: { thickness_min: 3 }, seed: 11 }));
   });
 });

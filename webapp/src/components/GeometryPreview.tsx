@@ -22,7 +22,7 @@ import {
 } from "@blueprintjs/core";
 import { ApiError, cancelGeometryPreview, getGeometryPreview, startGeometryPreview } from "../api/client";
 import { TERMINAL_JOB_STATUSES } from "../types/review";
-import type { GeometryJob, GeometryResult, JobStatus } from "../types/review";
+import type { GeometryJob, GeometryParams, GeometryResult, JobStatus } from "../types/review";
 import { Plot, DARK_LAYOUT, AXIS_STYLE } from "./plotly";
 import { geometryFromConfig, loadConfigDraft } from "./configDraft";
 import { formatParam, scrollToEnd } from "./format";
@@ -116,8 +116,21 @@ export function GeometrySectionChart({ result }: { result: GeometryResult }) {
   );
 }
 
-export default function GeometryPreview(): React.ReactElement {
-  const [seed, setSeed] = React.useState<number | null>(null);
+export interface GeometryPreviewProps {
+  /** Geometry inputs to preview; without it the Configure draft (localStorage) is used. */
+  geometry?: GeometryParams;
+  /** Fixed seed (the run's seed); hides the seed input. */
+  seed?: number;
+  /** Start a new preview automatically (debounced) whenever geometry or seed changes. */
+  autoRun?: boolean;
+}
+
+/** Delay between the last input change and an automatic preview start. */
+export const AUTO_RUN_DELAY_MS = 1200;
+
+export default function GeometryPreview({ geometry: geometryProp, seed: seedProp, autoRun = false }: GeometryPreviewProps = {}): React.ReactElement {
+  const [seedInput, setSeed] = React.useState<number | null>(null);
+  const seed = seedProp ?? seedInput;
   const [gridSize, setGridSize] = React.useState(50);
   const [nSamples, setNSamples] = React.useState(500);
   const [includeFaults, setIncludeFaults] = React.useState(true);
@@ -200,10 +213,12 @@ export default function GeometryPreview(): React.ReactElement {
     setStartError(null);
     setPollError(null);
     setLost(false);
-    const draft = loadConfigDraft();
-    const geometry = geometryFromConfig(draft);
+    const draft = geometryProp ? null : loadConfigDraft();
+    const geometry = geometryProp ?? geometryFromConfig(draft);
     setDraftInfo(
-      draft
+      geometryProp
+        ? null
+        : draft
         ? `Geometry parameters from the Configure tab: ${Object.entries(geometry)
             .map(([k, v]) => `${k}=${formatParam(v)}`)
             .join(", ")}`
@@ -240,26 +255,40 @@ export default function GeometryPreview(): React.ReactElement {
     }
   }
 
+  // Auto mode: restart the preview once the inputs have settled (the previous job is cancelled).
+  const autoKey = autoRun ? JSON.stringify([geometryProp, seed, includeFaults, gridSize, nSamples]) : null;
+  React.useEffect(() => {
+    if (!autoKey) return;
+    const t = setTimeout(() => {
+      if (job && active) void cancelGeometryPreview(job.job_id).catch(() => undefined);
+      void handleStart();
+    }, AUTO_RUN_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [autoKey]);
+
   const elapsed = job?.elapsed_s ?? 0;
   const result = job?.status === "complete" ? job.result : undefined;
 
   return (
     <div>
       <p style={{ fontSize: 12, color: "#a7b6c2", marginTop: 0 }}>
-        Runs the real Horizons + Faults pipeline on a small square cube in a background job and shows one inline
-        section. Geometry parameters come from the Configure tab; salt, channels and fans are off.
+        {autoRun
+          ? "Runs the real horizon and fault code and updates when these inputs change. Salt and fans are not drawn in the preview."
+          : "Runs the real Horizons + Faults pipeline on a small square cube in a background job and shows one inline section. Geometry parameters come from the Configure tab; salt, channels and fans are off."}
       </p>
       <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
-        <FormGroup label="Seed" labelInfo="(blank = random)" style={{ margin: 0 }}>
-          <NumericInput
-            aria-label="Preview seed"
-            value={seed ?? ""}
-            min={0}
-            placeholder="random"
-            onValueChange={(v, s) => setSeed(s.trim() === "" || !isFinite(v) ? null : Math.floor(v))}
-            style={{ width: 110 }}
-          />
-        </FormGroup>
+        {seedProp === undefined && (
+          <FormGroup label="Seed" labelInfo="(blank = random)" style={{ margin: 0 }}>
+            <NumericInput
+              aria-label="Preview seed"
+              value={seed ?? ""}
+              min={0}
+              placeholder="random"
+              onValueChange={(v, s) => setSeed(s.trim() === "" || !isFinite(v) ? null : Math.floor(v))}
+              style={{ width: 110 }}
+            />
+          </FormGroup>
+        )}
         <FormGroup label="Grid" labelInfo="(traces, 30–100)" style={{ margin: 0 }}>
           <NumericInput aria-label="Grid size" value={gridSize} min={30} max={100} onValueChange={(v) => setGridSize(v)} style={{ width: 80 }} />
         </FormGroup>
@@ -276,7 +305,7 @@ export default function GeometryPreview(): React.ReactElement {
           style={{ marginBottom: 8 }}
         />
         <Button intent={Intent.PRIMARY} icon="play" onClick={handleStart} loading={starting} disabled={active}>
-          Run geometry preview
+          {autoRun ? "Run again" : "Run geometry preview"}
         </Button>
         <Button intent={Intent.DANGER} icon="stop" onClick={handleCancel} disabled={!active}>
           Cancel

@@ -1,9 +1,10 @@
 import React from "react";
-import { AnchorButton, NonIdealState, Spinner, Button } from "@blueprintjs/core";
+import { AnchorButton, Card, Elevation, NonIdealState, Spinner, Button } from "@blueprintjs/core";
 import useManifest from "../hooks/useManifest";
 import type { ManifestEntry } from "../types/manifest";
 import SliceExplorer from "./SliceExplorer";
 import MetadataPanel from "./MetadataPanel";
+import GatherViewer, { isGather } from "./GatherViewer";
 
 interface RunViewerProps {
   folderId: string;
@@ -77,7 +78,7 @@ export default function RunViewer({ folderId }: RunViewerProps): React.ReactElem
           icon="arrow-left"
           minimal
           onClick={() => {
-            window.location.hash = "#/";
+            window.location.hash = "#/results";
           }}
         >
           All Runs
@@ -101,10 +102,24 @@ export default function RunViewer({ folderId }: RunViewerProps): React.ReactElem
 
       <SliceExplorer
         folderPath={runFolderPath}
-        volumes={entry.volumes}
+        volumes={entry.volumes.filter((v) => v.shape.length === 3)}
         runId={entry.run_id}
         renderAside={(selected) => <MetadataPanel entry={entry} selectedVolume={selected} />}
       />
+
+      {entry.volumes.filter(isGather).map((g) => (
+        <Card key={g.store_path} elevation={Elevation.ONE} style={{ marginTop: 16 }} aria-label="Pre-stack angle gather">
+          <h4 className="bp5-heading">Pre-stack angle gather</h4>
+          <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+            <div style={{ flex: "1 1 600px", minWidth: 300 }}>
+              <GatherViewer folderPath={runFolderPath} volume={g} />
+            </div>
+            <div style={{ flex: "0 0 360px", minWidth: 280 }}>
+              <MetadataPanel entry={entry} selectedVolume={g} />
+            </div>
+          </div>
+        </Card>
+      ))}
     </div>
   );
 }

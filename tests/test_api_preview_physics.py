@@ -202,3 +202,51 @@ def test_wedge_validation(dash_client, body, field):
     r = dash_client.post("/api/preview/wedge", json=body)
     assert r.status_code == 422, r.text
     assert field in r.json()["fields"]
+
+
+def test_bandpass_matches_the_pipeline_filter_and_spans_the_ranges(dash_client):
+    from datagenerator.Seismic import apply_butterworth_bandpass, derive_butterworth_bandpass
+
+    r = dash_client.post("/api/preview/bandpass", json={"bandwidth_low": [3, 6], "bandwidth_high": [20, 35], "bandwidth_ord": 4, "digi": 4})
+    assert r.status_code == 200, r.text
+    cases = r.json()["cases"]
+    assert (cases["widest"]["low_hz"], cases["widest"]["high_hz"]) == (3, 35)
+    assert (cases["narrowest"]["low_hz"], cases["narrowest"]["high_hz"]) == (6, 20)
+    typical = cases["typical"]
+    gain, freq = np.array(typical["gain"]), np.array(typical["frequency_hz"])
+    assert gain[np.argmin(abs(freq - 12))] > 0.95 and gain[np.argmin(abs(freq - 1))] < 0.05
+
+    # The impulse response is exactly the pipeline's filtfilt Butterworth.
+    spike = np.zeros(1024)
+    spike[512] = 1.0
+    b, a = derive_butterworth_bandpass(4.5, 27.5, 4, order=4)
+    h = apply_butterworth_bandpass(spike, b, a)
+    centre = typical["time_ms"].index(0)
+    assert typical["amplitude"][centre] == pytest.approx(1.0)
+    assert typical["amplitude"][centre + 3] == pytest.approx(h[515] / h[512], abs=1e-5)
+
+
+def test_bandpass_rejects_high_cut_above_nyquist(dash_client):
+    r = dash_client.post("/api/preview/bandpass", json={"bandwidth_high": [20, 90], "digi": 8})
+    assert r.status_code == 422 and "bandwidth_high" in r.json()["fields"]
+
+
+def test_wedge_uses_pipeline_bandpass_when_given(dash_client):
+    body = {"n_traces": 5, "n_samples": 120, "reservoir_top_sample": 40, "max_thickness_ms": 20,
+            "bandwidth_low": [3, 6], "bandwidth_high": [20, 35], "bandwidth_ord": 4}
+    d = dash_client.post("/api/preview/wedge", json=body).json()
+    assert d["wavelet"]["kind"] == "butterworth_bandpass" and d["wavelet"]["low_hz"] == 4.5
+
+
+def test_gather_endpoint_one_trace_per_angle(dash_client):
+    r = dash_client.post("/api/preview/gather", json={"angle_min": 0, "angle_max": 40, "angle_step": 5, "fluid": "gas"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["angles_deg"] == [0, 5, 10, 15, 20, 25, 30, 35, 40]
+    assert len(d["traces"]) == 9 and len(d["traces"][0]) == len(d["time_ms"])
+    assert d["wavelet"]["kind"] == "butterworth_bandpass"
+
+
+def test_gather_endpoint_validates_angle_range(dash_client):
+    r = dash_client.post("/api/preview/gather", json={"angle_min": 30, "angle_max": 10})
+    assert r.status_code == 422 and "angle_max" in r.json()["fields"]

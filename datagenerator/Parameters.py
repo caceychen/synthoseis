@@ -767,6 +767,11 @@ class Parameters:
             raise ValueError(
                 f"zoeppritz_form must be one of {ZOEPPRITZ_FORMS}, got {self.zoeppritz_form!r}"
             )
+        # Opt-in (default off): pre-stack angle gathers written to
+        # seismic/angle_gather_<stamp>.zarr. Draws no random numbers.
+        from datagenerator.angle_gathers import parse_angle_gathers
+
+        self.angle_gathers = parse_angle_gathers(d.get("angle_gathers"))
         # Opt-in (default off): AVA target control. Each oil/gas closure draws
         # a target class from ava_control.class_distribution and a recipe from
         # datagenerator.ava.AVA_V0_RECIPES that overrides its rock properties.

@@ -149,14 +149,33 @@ def _read_parameters_db(run_dir: Path) -> dict[str, str]:
         return {}
     try:
         conn = sqlite3.connect(str(db_path))
-        rows = conn.execute(
-            "SELECT key, value FROM model_parameters"
-        ).fetchall()
-        conn.close()
-        return {str(k): str(v) for k, v in rows}
+        try:
+            cur = conn.execute("SELECT * FROM model_parameters")
+            cols = [d[0] for d in cur.description]
+            rows = cur.fetchall()
+        finally:
+            conn.close()
     except Exception as exc:
         logger.warning("Could not read parameters.db in %s: %s", run_dir, exc)
         return {}
+    if cols == ["key", "value"]:  # key/value layout
+        return {str(k): str(v) for k, v in rows}
+    # Parameters.write_sqldict_to_db layout: one row, one column per parameter.
+    return {c: ("" if v is None else str(v)) for c, v in zip(cols, rows[0])} if rows else {}
+
+
+def _read_run_metadata(run_dir: Path, volumes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run metadata stamped into every store's root attrs (config, seed) by main.build_model."""
+    for vol in volumes:
+        meta_path = run_dir / vol["store_path"] / "zarr.json"
+        try:
+            attrs = json.loads(meta_path.read_text()).get("attributes") or {}
+        except (OSError, ValueError):
+            continue
+        meta = attrs.get("synthoseis_run")
+        if isinstance(meta, dict):
+            return meta
+    return {}
 
 
 def _scan_run_dir(run_dir: Path) -> dict[str, Any]:
@@ -212,6 +231,7 @@ def _scan_run_dir(run_dir: Path) -> dict[str, Any]:
     # 4. Parameters
     # ------------------------------------------------------------------ #
     parameters = _read_parameters_db(run_dir)
+    meta = _read_run_metadata(run_dir, volumes)
 
     return {
         "run_id": run_id,
@@ -220,6 +240,9 @@ def _scan_run_dir(run_dir: Path) -> dict[str, Any]:
         "cube_shape": cube_shape,
         "volumes": volumes,
         "parameters": parameters,
+        # Config the run was generated from and its seed (empty / None for legacy runs).
+        "config": meta.get("config") or {},
+        "seed": meta.get("seed"),
     }
 
 

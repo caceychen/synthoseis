@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  AnchorButton,
   Button,
   InputGroup,
   NonIdealState,
@@ -123,6 +124,7 @@ export default function ProjectDashboard(): React.ReactElement {
           icon="folder-open"
           title="Choose a project folder"
           description="Enter the path to a synthoseis output folder above and click Load, or use the browse button."
+          action={<AnchorButton href="#/" icon="build">Design and generate a model</AnchorButton>}
         />
       ) : loading ? (
         <div style={{ display: "flex", justifyContent: "center", marginTop: 80 }}>

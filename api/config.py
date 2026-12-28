@@ -26,6 +26,17 @@ class SandFraction(BaseModel):
         return self
 
 
+class AngleGathers(BaseModel):
+    """Opt-in pre-stack angle gathers; ranges are checked in api.validation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    angle_min: float = 5
+    angle_max: float = 45
+    angle_step: float = 2
+
+
 class SimulationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -79,6 +90,7 @@ class SimulationConfig(BaseModel):
     #: Opt-in AVA target control and "physical" RPM overrides; validated in
     #: depth by datagenerator.Parameters. Omitted from the run config when unset.
     zoeppritz_form: Literal["legacy", "exact"] = "exact"
+    angle_gathers: AngleGathers | None = None
     ava_control: dict | None = None
     physical_rpm: dict | None = None
 
@@ -124,7 +136,7 @@ class SimulationConfig(BaseModel):
     def to_config_json(self) -> dict:
         """Serialise to the exact dict structure Parameters.__init__ expects."""
         d = self.model_dump(exclude={"run_id", "seed"})
-        for key in ("ava_control", "physical_rpm"):
+        for key in ("ava_control", "physical_rpm", "angle_gathers"):
             if d.get(key) is None:
                 d.pop(key, None)
         d["sand_layer_fraction"] = {

@@ -265,6 +265,83 @@ def wavelet(peak_hz: float, digi_ms: float) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# 3b. Production bandpass filter (what every angle stack and gather goes through)
+# --------------------------------------------------------------------------- #
+
+def _check_bandpass(low_hz: float, high_hz: float, order: int, digi_ms: float) -> None:
+    nyquist = 500.0 / digi_ms
+    if not 0 < low_hz < high_hz:
+        raise PreviewError("low-cut must be > 0 and below the high-cut", field="bandwidth_high")
+    if high_hz >= nyquist:
+        raise PreviewError(
+            f"high-cut {high_hz:g} Hz must be below the Nyquist frequency ({nyquist:g} Hz at {digi_ms:g} ms)",
+            field="bandwidth_high",
+        )
+    if order < 1:
+        raise PreviewError("bandwidth_ord must be >= 1", field="bandwidth_ord")
+
+
+def apply_bandpass(data: np.ndarray, low_hz: float, high_hz: float, order: int, digi_ms: float) -> np.ndarray:
+    """The pipeline's zero-phase Butterworth bandpass along the last axis (``Seismic.apply_bandlimits``)."""
+    from datagenerator.Seismic import apply_butterworth_bandpass, derive_butterworth_bandpass
+
+    _check_bandpass(low_hz, high_hz, order, digi_ms)
+    b, a = derive_butterworth_bandpass(low_hz, high_hz, digi_ms, order=order)
+    return apply_butterworth_bandpass(data, b, a)
+
+
+def bandpass_case(low_hz: float, high_hz: float, order: int, digi_ms: float, n: int = 1024) -> dict[str, Any]:
+    """Impulse response and gain of the production filter for one low/high-cut pair."""
+    spike = np.zeros(n)
+    spike[n // 2] = 1.0
+    h = apply_bandpass(spike, low_hz, high_hz, order, digi_ms)
+    gain = np.abs(np.fft.rfft(h))
+    freq = np.fft.rfftfreq(n, d=digi_ms / 1000.0)
+    peak = np.abs(h).max()
+    idx = np.nonzero(np.abs(h) > 0.01 * peak)[0]
+    half = int(max(n // 2 - idx.min(), idx.max() - n // 2)) + 2
+    lo, hi = max(0, n // 2 - half), min(n, n // 2 + half + 1)
+    keep = freq <= min(freq[-1], high_hz * 2.0)
+    return {
+        "low_hz": round(float(low_hz), 3),
+        "high_hz": round(float(high_hz), 3),
+        "time_ms": _round((np.arange(lo, hi) - n // 2) * digi_ms, 3),
+        "amplitude": _round(h[lo:hi] / peak),
+        "frequency_hz": _round(freq[keep], 3),
+        "gain": _round(gain[keep]),
+    }
+
+
+def bandpass(bandwidth_low: list[float], bandwidth_high: list[float], order: int, digi_ms: float) -> dict[str, Any]:
+    """Filter responses spanning the configured low/high-cut ranges.
+
+    A run draws its low-cut uniformly from ``bandwidth_low`` and its high-cut
+    from ``bandwidth_high``: the "widest" and "narrowest" cases bound every
+    possible run, "typical" uses the middle of both ranges.
+    """
+    if bandwidth_low[0] > bandwidth_low[1]:
+        raise PreviewError("bandwidth_low must be [min, max]", field="bandwidth_low")
+    if bandwidth_high[0] > bandwidth_high[1]:
+        raise PreviewError("bandwidth_high must be [min, max]", field="bandwidth_high")
+    cases = {
+        "widest": (bandwidth_low[0], bandwidth_high[1]),
+        "typical": (float(np.mean(bandwidth_low)), float(np.mean(bandwidth_high))),
+        "narrowest": (bandwidth_low[1], bandwidth_high[0]),
+    }
+    return {
+        "order": order,
+        "digi_ms": digi_ms,
+        "nyquist_hz": 500.0 / digi_ms,
+        "cases": {name: bandpass_case(lo, hi, order, digi_ms) for name, (lo, hi) in cases.items()},
+        "description": "Zero-phase (forward-backward) Butterworth bandpass, as applied to every angle stack and gather",
+    }
+
+
+def typical_bandpass(bandwidth_low: list[float], bandwidth_high: list[float], order: int) -> tuple[float, float, int]:
+    return float(np.mean(bandwidth_low)), float(np.mean(bandwidth_high)), int(order)
+
+
+# --------------------------------------------------------------------------- #
 # 4. Wedge gather
 # --------------------------------------------------------------------------- #
 
@@ -280,10 +357,16 @@ def wedge(
     n_samples: int,
     reservoir_top_sample: int,
     digi_ms: float,
-    wavelet_hz: float,
+    wavelet_hz: float = 30.0,
     layers: dict[str, tuple[float, float, float]] | None = None,
+    bandpass_filter: tuple[float, float, int] | None = None,
 ) -> dict[str, Any]:
-    """Reservoir wedge between two shales, convolved with a Ricker wavelet.
+    """Reservoir wedge between two shales, bandlimited like the pipeline.
+
+    With ``bandpass_filter=(low_hz, high_hz, order)`` the reflectivity goes
+    through the pipeline's zero-phase Butterworth bandpass (what the angle
+    stacks and gathers use); without it, it is convolved with a Ricker wavelet
+    of ``wavelet_hz`` (kept for API compatibility).
 
     Layer properties come from ``layers`` if given, else from the RPM at
     ``depth_m`` (shale / ``fluid`` sand / shale).  Reflectivity is Zoeppritz at
@@ -341,8 +424,16 @@ def wedge(
             rc[:, t, top] = top_rc
             rc[:, t, top + ns] = base_rc
 
-    wt, w = ricker(wavelet_hz, digi_ms)
-    synth = fftconvolve(rc, w[None, None, :], mode="same", axes=-1)
+    if bandpass_filter is not None:
+        low, high, order = bandpass_filter
+        synth = apply_bandpass(rc, low, high, order, digi_ms)
+        case = bandpass_case(low, high, order, digi_ms)
+        wt, w = np.asarray(case["time_ms"]), np.asarray(case["amplitude"])
+        wavelet_info = {"kind": "butterworth_bandpass", "low_hz": low, "high_hz": high, "order": order}
+    else:
+        wt, w = ricker(wavelet_hz, digi_ms)
+        synth = fftconvolve(rc, w[None, None, :], mode="same", axes=-1)
+        wavelet_info = {"kind": "ricker", "peak_hz": wavelet_hz}
 
     def layer(p):
         return {"vp": p[0], "vs": p[1], "rho": p[2]}
@@ -354,9 +445,50 @@ def wedge(
         "synthetics": _round(synth),  # [angle][trace][sample]
         "rc_top": _round(top_rc),     # [angle]
         "rc_base": _round(base_rc),   # [angle]
-        "wavelet": {"time_ms": _round(wt, 3), "amplitude": _round(w)},
+        "wavelet": {"time_ms": _round(wt, 3), "amplitude": _round(w), **wavelet_info},
         "layers": {"upper_shale": layer(upper), "reservoir": layer(res), "lower_shale": layer(lower)},
         "layer_source": source,
         "axes": {"x": "trace (reservoir thickness, ms)", "y": "time (ms)"},
         "units": {"time": "ms", "vp": "m/s", "vs": "m/s", "rho": "g/cc"},
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 5. Pre-stack angle gather of one reservoir
+# --------------------------------------------------------------------------- #
+
+def angle_gather(
+    *,
+    rpm_name: str,
+    depth_m: float,
+    fluid: str,
+    thickness_ms: float,
+    angles_deg: list[float],
+    digi_ms: float,
+    bandpass_filter: tuple[float, float, int],
+    n_samples: int = 160,
+) -> dict[str, Any]:
+    """One trace per angle for shale / ``fluid`` sand of ``thickness_ms`` / shale.
+
+    Same physics as a pipeline gather (Zoeppritz at every angle, production
+    bandpass) for a single reservoir instead of the 3-D model; no noise.
+    """
+    top = n_samples // 3
+    w = wedge(
+        rpm_name=rpm_name, depth_m=depth_m, fluid=fluid, angles_deg=angles_deg,
+        min_thickness_ms=thickness_ms, max_thickness_ms=thickness_ms, n_traces=2,
+        n_samples=n_samples, reservoir_top_sample=top, digi_ms=digi_ms,
+        bandpass_filter=bandpass_filter,
+    )
+    return {
+        "angles_deg": w["angles_deg"],
+        "time_ms": w["time_ms"],
+        "traces": [tr[0] for tr in w["synthetics"]],  # [angle][sample]
+        "rc_top": w["rc_top"],
+        "rc_base": w["rc_base"],
+        "thickness_ms": w["thickness_ms"][0],
+        "reservoir_top_ms": top * digi_ms,
+        "layers": w["layers"],
+        "layer_source": w["layer_source"],
+        "wavelet": w["wavelet"],
     }

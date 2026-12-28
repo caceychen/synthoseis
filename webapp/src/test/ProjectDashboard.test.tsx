@@ -78,6 +78,13 @@ describe("ProjectDashboard", () => {
     localStorage.clear();
   });
 
+  it("links to the design page before an output folder is selected", () => {
+    localStorage.removeItem("synthoseis_project_folder");
+    mockUseManifest.mockReturnValue({ data: [], loading: false, error: null });
+    render(<ProjectDashboard />);
+    expect(screen.getByRole("button", { name: /design and generate/i })).toHaveAttribute("href", "#/");
+  });
+
   it("shows a spinner while loading", async () => {
     mockUseManifest.mockReturnValue({ data: null, loading: true, error: null });
     render(<ProjectDashboard />);

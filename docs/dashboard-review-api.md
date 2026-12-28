@@ -31,8 +31,10 @@ background jobs end in an explicit `failed` / `timeout` / `cancelled` status wit
 |---|---|---|---|
 | 1a | `POST /api/preview/rpm-trends` | JSON `{rpm="example", z_min=0, z_max=5000, z_step=50}` | `{rpm, depth_m[], curves{shale,brine_sand,oil_sand,gas_sand}{vp[],vs[],rho[]}, units}` |
 | 1b | `POST /api/preview/avo` | `{rpm, depth_m=2000, incident_angles=[7,15,24], include_reference_classes=true}` | `{rpm, depth_m, incident_angles, points[{label, kind, intercept, gradient, upper, lower, rpp[{angle_deg,rpp}], fluid? \| avo_class?}], axes, units}` |
-| 1c | `POST /api/preview/wavelet` | `{peak_hz=30, digi=4}` | `{kind, peak_hz, digi_ms, time_ms[], amplitude[], spectrum{frequency_hz[],amplitude[]}, units}` |
-| 1d | `POST /api/preview/wedge` | `{rpm="example"\|null, depth_m, fluid="gas", incident_angles, min_thickness_ms=0, max_thickness_ms=60, n_traces=100, n_samples=250, reservoir_top_sample=100, digi=4, wavelet_hz=30, layers?}` | `{angles_deg[], time_ms[], thickness_ms[], synthetics[angle][trace][sample], rc_top[angle], rc_base[angle], wavelet{time_ms[],amplitude[]}, layers, layer_source, axes, units}` |
+| 1c | `POST /api/preview/wavelet` | `{peak_hz=30, digi=4}` | `{kind, peak_hz, digi_ms, time_ms[], amplitude[], spectrum{frequency_hz[],amplitude[]}, units}` (not used by the dashboard: the pipeline has no Ricker wavelet) |
+| 1d | `POST /api/preview/wedge` | `{rpm="example"\|null, depth_m, fluid="gas", incident_angles, min_thickness_ms=0, max_thickness_ms=60, n_traces=100, n_samples=250, reservoir_top_sample=100, digi=4, wavelet_hz=30, layers?, bandwidth_low?, bandwidth_high?, bandwidth_ord?}` | `{angles_deg[], time_ms[], thickness_ms[], synthetics[angle][trace][sample], rc_top[angle], rc_base[angle], wavelet{time_ms[],amplitude[],kind,...}, layers, layer_source, axes, units}` |
+| 1e | `POST /api/preview/bandpass` | `{bandwidth_low=[3,6], bandwidth_high=[20,35], bandwidth_ord=4, digi=4}` | `{order, digi_ms, nyquist_hz, cases{widest,typical,narrowest}{low_hz, high_hz, time_ms[], amplitude[], frequency_hz[], gain[]}, description}` |
+| 1f | `POST /api/preview/gather` | `{rpm, depth_m=2000, fluid="gas", thickness_ms=20, angle_min=5, angle_max=45, angle_step=2, bandwidth_low, bandwidth_high, bandwidth_ord, digi}` | `{angles_deg[], time_ms[], traces[angle][sample], rc_top[], rc_base[], thickness_ms, reservoir_top_ms, layers, layer_source}` |
 | 2a | `POST /api/preview/geometry` → **202** | `{geometry{...}?, seed?, include_faults=true, grid_size=50, n_samples=500, timeout_s=180}` | job record (below) |
 | 2b | `GET /api/preview/geometry/{job_id}` | – | job record; `result` present when `status=="complete"` |
 | 2c | `DELETE /api/preview/geometry/{job_id}` | – | job record (cancel; idempotent) |
@@ -70,8 +72,16 @@ are the same classes a real run uses; reflectivity is the pipeline's own Zoeppri
   `{vp,vs,rho}`; set `rpm:null`). Thickness runs linearly from `min_thickness_ms` to
   `max_thickness_ms` across `n_traces`; where it is 0 the single interface is upper→lower shale.
   The reflection of an interface between samples *k-1* and *k* is placed on sample *k*, then
-  convolved with the Ricker. Limit: `angles × n_traces × n_samples ≤ 400 000` (422 on `n_traces`);
+  filtered with the pipeline bandpass at the middle of `bandwidth_low` / `bandwidth_high` when all
+  three bandwidth fields are given, else convolved with a Ricker of `wavelet_hz`. Limit: `angles × n_traces × n_samples ≤ 400 000` (422 on `n_traces`);
   the wedge must fit in `n_samples` (422 on `reservoir_top_sample`).
+
+* **bandpass** – the pipeline's zero-phase Butterworth bandpass (`Seismic.apply_bandlimits`): impulse
+  response (normalised to 1 at t = 0) and gain for the widest (`low[0]`, `high[1]`), typical (middle of
+  both ranges) and narrowest (`low[1]`, `high[0]`) cuts. Every run's filter lies between widest and
+  narrowest. 422 on `bandwidth_high` when a cut is at or above Nyquist.
+* **gather** – shale / `fluid` sand of `thickness_ms` / shale at `depth_m`, one trace per angle from
+  `angle_min` to `angle_max` (same limits as the run's `angle_gathers`), typical bandpass, no noise.
 
 ## 2. Geometry preview (background job)
 

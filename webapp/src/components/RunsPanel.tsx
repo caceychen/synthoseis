@@ -95,10 +95,10 @@ export default function RunsPanel(): React.ReactElement {
       <NonIdealState
         icon="history"
         title="No simulation runs yet"
-        description='Click "Launch" to start your first simulation.'
+        description='Design a model and click "Generate" to start your first run.'
         action={
-          <AnchorButton href="#/launch" intent={Intent.PRIMARY} icon="play">
-            Launch
+          <AnchorButton href="#/" intent={Intent.PRIMARY} icon="build">
+            Design &amp; Generate
           </AnchorButton>
         }
       />

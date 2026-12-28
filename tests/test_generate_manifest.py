@@ -737,3 +737,15 @@ class TestCLI:
             text=True,
         )
         assert result.returncode == 0
+
+
+def test_parameters_from_pipeline_wide_table(tmp_path):
+    """Parameters.write_sqldict_to_db writes one row with a column per parameter."""
+    gm = _load_generate_manifest()
+    run_dir = _make_run_dir(tmp_path)
+    conn = sqlite3.connect(str(run_dir / "parameters.db"))
+    conn.execute("CREATE TABLE model_parameters (model_id string primary key, sn_db, number_faults)")
+    conn.execute("INSERT INTO model_parameters VALUES (?, ?, ?)", ("m", "12.5", "3"))
+    conn.commit()
+    conn.close()
+    assert gm._read_parameters_db(run_dir) == {"model_id": "m", "sn_db": "12.5", "number_faults": "3"}

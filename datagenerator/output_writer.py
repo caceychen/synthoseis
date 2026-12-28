@@ -102,6 +102,53 @@ def read_volume_from_zarr(path: str, name: str = "data") -> np.ndarray:
     return ds[name].values
 
 
+#: Gather chunk footprint (inline x crossline traces per chunk, one angle per chunk):
+#: angles are written one at a time, and reading one CDP gather touches one small
+#: chunk per angle instead of a whole angle volume.
+GATHER_TRACE_CHUNK = 16
+
+
+def create_angle_gather_store(
+    path: str,
+    angles,
+    spatial_shape: tuple[int, int, int],
+    name: str = "amplitude",
+    attrs: dict | None = None,
+    compressor: BloscCodec | None = _DEFAULT_COMPRESSOR,
+) -> zarr.Array:
+    """Create an empty ``(angle, inline, crossline, time)`` store to fill one angle at a time.
+
+    The layout matches :func:`write_volume_to_zarr` (one data variable plus an
+    ``angle`` coordinate, dimension names in the zarr v3 metadata), so
+    ``xarray.open_zarr`` and the dashboard read it like any other output.  Call
+    :func:`finalize_store` once every angle is written.
+    """
+    angles = np.asarray(angles, dtype="float32")
+    root = zarr.open_group(path, mode="w", zarr_format=3)
+    coord = root.create_array("angle", shape=angles.shape, dtype="float32", dimension_names=["angle"])
+    coord[:] = angles
+    coord.attrs["units"] = "degrees"
+    il, xl, nt = spatial_shape
+    arr = root.create_array(
+        name,
+        shape=(len(angles), il, xl, nt),
+        dtype="float32",
+        chunks=(1, min(GATHER_TRACE_CHUNK, il), min(GATHER_TRACE_CHUNK, xl), nt),
+        compressors=[compressor] if compressor is not None else None,
+        dimension_names=["angle", "inline", "crossline", "time"],
+        fill_value=0.0,
+    )
+    arr.attrs.update(_json_safe(attrs or {}))
+    return arr
+
+
+def finalize_store(path: str) -> None:
+    """Consolidate a store's metadata (what ``xarray.open_zarr`` looks for first)."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*[Cc]onsolidated metadata.*", category=UserWarning)
+        zarr.consolidate_metadata(path)
+
+
 # ---------------------------------------------------------------------------
 # Opt-in AVA outputs (config flag ``ava_labels``)
 # ---------------------------------------------------------------------------

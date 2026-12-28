@@ -1,23 +1,10 @@
 /**
- * Physics preview charts (synchronous /api/preview/* endpoints):
- * RPM depth trends, AVO intercept–gradient crossplot (with reference AVO
- * classes) and the Ricker wavelet with its spectrum.
+ * Rock-physics preview charts: RPM depth trends and the AVO intercept–gradient
+ * crossplot (with reference AVO classes).
  */
 import React from "react";
-import { Callout, Card, Elevation, Intent, Spinner } from "@blueprintjs/core";
-import { previewAvo, previewRpmTrends, previewWavelet } from "../api/client";
-import { useDebouncedRequest } from "../hooks/useDebounced";
 import { Plot, DARK_LAYOUT, AXIS_STYLE } from "./plotly";
-import type { AvoResponse, RpmTrendsResponse, WaveletResponse } from "../types/review";
-
-export interface PhysicsInputs {
-  rpm: string;
-  depthM: number;
-  angles: number[];
-  zMax: number;
-  peakHz: number;
-  digi: number;
-}
+import type { AvoResponse, RpmTrendsResponse } from "../types/review";
 
 export const FLUID_COLORS: Record<string, string> = {
   shale: "#a7b6c2",
@@ -35,38 +22,6 @@ const CURVE_LABEL: Record<string, string> = {
   oil_sand: "Oil sand",
   gas_sand: "Gas sand",
 };
-
-function ChartCard({
-  title,
-  subtitle,
-  loading,
-  error,
-  children,
-}: {
-  title: string;
-  subtitle?: string;
-  loading: boolean;
-  error: string | null;
-  children: React.ReactNode;
-}) {
-  return (
-    <Card elevation={Elevation.ONE} style={{ padding: 12, minWidth: 0 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <h5 className="bp5-heading" style={{ margin: 0 }}>
-          {title}
-        </h5>
-        {loading && <Spinner size={16} />}
-      </div>
-      {subtitle && <p style={{ fontSize: 11, color: "#a7b6c2", margin: "2px 0 4px" }}>{subtitle}</p>}
-      {error && (
-        <Callout intent={Intent.DANGER} icon="error" style={{ marginBottom: 6 }}>
-          {error}
-        </Callout>
-      )}
-      {children}
-    </Card>
-  );
-}
 
 export function RpmTrendsChart({ data }: { data: RpmTrendsResponse }) {
   const props = [
@@ -160,88 +115,5 @@ export function AvoChart({ data }: { data: AvoResponse }) {
       style={{ width: "100%", height: 380 }}
       config={{ responsive: true, displaylogo: false }}
     />
-  );
-}
-
-export function WaveletChart({ data }: { data: WaveletResponse }) {
-  return (
-    <Plot
-      data={[
-        { type: "scatter", mode: "lines", x: data.time_ms, y: data.amplitude, name: "Wavelet", line: { color: "#8abbff" } },
-        {
-          type: "scatter",
-          mode: "lines",
-          x: data.spectrum.frequency_hz,
-          y: data.spectrum.amplitude,
-          name: "Amplitude spectrum",
-          xaxis: "x2",
-          yaxis: "y2",
-          line: { color: "#ffd54f" },
-        } as Plotly.Data,
-      ]}
-      layout={{
-        ...DARK_LAYOUT,
-        height: 380,
-        margin: { t: 8, l: 56, r: 12, b: 96 },
-        showlegend: false,
-        xaxis: { ...AXIS_STYLE, domain: [0, 0.46], title: { text: "Time (ms)" } },
-        yaxis: { ...AXIS_STYLE, title: { text: "Amplitude (normalised)" } },
-        xaxis2: { ...AXIS_STYLE, domain: [0.56, 1], title: { text: "Frequency (Hz)" }, anchor: "y2" },
-        yaxis2: { ...AXIS_STYLE, anchor: "x2", title: { text: "Spectrum (normalised)" } },
-      } as Partial<Plotly.Layout>}
-      useResizeHandler
-      style={{ width: "100%", height: 380 }}
-      config={{ responsive: true, displaylogo: false }}
-    />
-  );
-}
-
-export default function PhysicsPreview({ inputs }: { inputs: PhysicsInputs }): React.ReactElement {
-  const { rpm, depthM, angles, zMax, peakHz, digi } = inputs;
-  const trends = useDebouncedRequest(
-    JSON.stringify(["trends", rpm, zMax]),
-    () => previewRpmTrends({ rpm, z_min: 0, z_max: zMax, z_step: Math.max(5, zMax / 200) }),
-    400,
-    !!rpm
-  );
-  const avo = useDebouncedRequest(
-    JSON.stringify(["avo", rpm, depthM, angles]),
-    () => previewAvo({ rpm, depth_m: depthM, incident_angles: angles, include_reference_classes: true }),
-    400,
-    !!rpm && angles.length > 0
-  );
-  const wavelet = useDebouncedRequest(
-    JSON.stringify(["wavelet", peakHz, digi]),
-    () => previewWavelet({ peak_hz: peakHz, digi }),
-    400
-  );
-
-  return (
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(380px, 1fr))", gap: 12 }}>
-      <ChartCard
-        title="Rock-physics trends"
-        subtitle={`Model "${rpm}": shale and brine/oil/gas sand vs depth`}
-        loading={trends.loading}
-        error={trends.error}
-      >
-        {trends.data && <RpmTrendsChart data={trends.data} />}
-      </ChartCard>
-      <ChartCard
-        title="AVO crossplot"
-        subtitle={`Sand under shale at ${depthM} m; angles ${angles.join(", ")}°; Shuey A/B, exact Zoeppritz R(θ) on hover`}
-        loading={avo.loading}
-        error={angles.length === 0 ? "Add at least one incident angle." : avo.error}
-      >
-        {avo.data && <AvoChart data={avo.data} />}
-      </ChartCard>
-      <ChartCard
-        title="Wavelet"
-        subtitle={`Zero-phase Ricker, ${peakHz} Hz peak, ${digi} ms sampling`}
-        loading={wavelet.loading}
-        error={wavelet.error}
-      >
-        {wavelet.data && <WaveletChart data={wavelet.data} />}
-      </ChartCard>
-    </div>
   );
 }

@@ -8,16 +8,19 @@
 import type { RunRecord, SimulationConfig, RunStatus } from "../types/simulation";
 import type {
   AvoResponse,
+  BandpassRequest,
+  BandpassResponse,
   CompareResponse,
   ConfigRanges,
   FieldMessages,
+  GatherRequest,
+  GatherResponse,
   GeometryJob,
   GeometryPreviewRequest,
   InspectResponse,
   RpmTrendsResponse,
   RunSummary,
   ValidationResult,
-  WaveletResponse,
   WedgeRequest,
   WedgeResponse,
 } from "../types/review";
@@ -267,12 +270,18 @@ export async function previewAvo(req: {
   return sendJson("POST", "/api/preview/avo", req);
 }
 
-export async function previewWavelet(req: { peak_hz?: number; digi?: number }): Promise<WaveletResponse> {
-  return sendJson("POST", "/api/preview/wavelet", req);
-}
-
 export async function previewWedge(req: WedgeRequest): Promise<WedgeResponse> {
   return sendJson("POST", "/api/preview/wedge", req);
+}
+
+/** Impulse response and gain of the pipeline bandpass (widest / typical / narrowest cuts). */
+export async function previewBandpass(req: BandpassRequest): Promise<BandpassResponse> {
+  return sendJson("POST", "/api/preview/bandpass", req);
+}
+
+/** Pre-stack angle gather (one trace per angle) of one reservoir. */
+export async function previewGather(req: GatherRequest): Promise<GatherResponse> {
+  return sendJson("POST", "/api/preview/gather", req);
 }
 
 // ---------------------------------------------------------------------------

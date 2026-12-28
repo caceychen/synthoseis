@@ -31,6 +31,7 @@ from pydantic import ValidationError
 
 from api.config import SimulationConfig
 from api.previews.physics import supported_rpm_projects
+from datagenerator.angle_gathers import ANGLE_RANGE, MAX_ANGLES, STEP_RANGE, angle_gather_errors
 
 # --------------------------------------------------------------------------- #
 # Range tables
@@ -87,6 +88,12 @@ def field_ranges() -> dict[str, Any]:
     out["sand_layer_fraction"] = {
         "min": {"min": SAND_FRACTION_RANGE[0], "max": SAND_FRACTION_RANGE[1]},
         "max": {"min": SAND_FRACTION_RANGE[0], "max": SAND_FRACTION_RANGE[1]},
+    }
+    out["angle_gathers"] = {
+        "angle_min": {"min": ANGLE_RANGE[0], "max": ANGLE_RANGE[1]},
+        "angle_max": {"min": ANGLE_RANGE[0], "max": ANGLE_RANGE[1]},
+        "angle_step": {"min": STEP_RANGE[0], "max": STEP_RANGE[1]},
+        "max_angles": MAX_ANGLES,
     }
     return out
 
@@ -179,6 +186,12 @@ def validate_config(raw: Any) -> dict[str, Any]:
                 errors[f"incident_angles.{i}"] = (
                     f"incident angle must be between {_fmt(lo)} and {_fmt(hi)} degrees (got {_fmt(v)})"
                 )
+        if 0 < len(raw["incident_angles"]) < 3:
+            # Seismic.write_final_cubes_to_disk scales stacks 0, 1, 2 by the near/mid/far factors.
+            errors["incident_angles"] = (
+                "angle stacks need at least 3 incident angles (near, mid, far); "
+                "use angle_gathers for other angle sampling"
+            )
 
     slf = raw.get("sand_layer_fraction")
     if isinstance(slf, dict):
@@ -270,6 +283,9 @@ def validate_config(raw: Any) -> dict[str, Any]:
             errors["signal_to_noise_ratio_db.2"] = "SNR maximum must be >= SNR mode"
 
     # 5. Project must be a model that select_rpm knows (otherwise the run sys.exit()s).
+    for key, msg in angle_gather_errors(raw.get("angle_gathers")).items():
+        errors.setdefault(key, msg)
+
     proj = raw.get("project")
     if isinstance(proj, str) and "project" not in errors:
         known = supported_rpm_projects()
@@ -291,7 +307,10 @@ def validate_config(raw: Any) -> dict[str, Any]:
                 "and the run can fail. Use max >= 6, or expect the occasional failed run."
             )
     wf = raw.get("work_folder")
-    if isinstance(wf, str) and "work_folder" not in errors and wf:
+    pf = raw.get("project_folder")
+    # POST /api/runs creates project_folder before the run starts, so it may be used as work_folder.
+    same_as_project = isinstance(pf, str) and os.path.expanduser(wf or "") == os.path.expanduser(pf)
+    if isinstance(wf, str) and "work_folder" not in errors and wf and not same_as_project:
         if not os.path.exists(os.path.expanduser(wf)):
             warnings["work_folder"] = (
                 "work_folder does not exist; the pipeline will silently use /tmp instead."

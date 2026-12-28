@@ -15,7 +15,8 @@ import {
   inspectPoint,
   previewAvo,
   previewRpmTrends,
-  previewWavelet,
+  previewBandpass,
+  previewGather,
   previewWedge,
   startGeometryPreview,
   submitRun,
@@ -125,8 +126,13 @@ describe("preview client", () => {
   it.each([
     ["rpm-trends", () => previewRpmTrends({ rpm: "example" }), { rpm: "example" }],
     ["avo", () => previewAvo({ depth_m: 1500 }), { depth_m: 1500 }],
-    ["wavelet", () => previewWavelet({ peak_hz: 25 }), { peak_hz: 25 }],
+    ["bandpass", () => previewBandpass({ bandwidth_low: [3, 6], bandwidth_high: [20, 35], bandwidth_ord: 4, digi: 4 }), { bandwidth_low: [3, 6], bandwidth_high: [20, 35], bandwidth_ord: 4, digi: 4 }],
     ["wedge", () => previewWedge({ fluid: "oil" }), { fluid: "oil" }],
+    [
+      "gather",
+      () => previewGather({ rpm: "example", depth_m: 2000, fluid: "gas", thickness_ms: 20, angle_min: 5, angle_max: 45, angle_step: 2, bandwidth_low: [3, 6], bandwidth_high: [20, 35], bandwidth_ord: 4, digi: 4 }),
+      { rpm: "example", depth_m: 2000, fluid: "gas", thickness_ms: 20, angle_min: 5, angle_max: 45, angle_step: 2, bandwidth_low: [3, 6], bandwidth_high: [20, 35], bandwidth_ord: 4, digi: 4 },
+    ],
   ])("POSTs /api/preview/%s", async (name, call, body) => {
     fetchSpy.mockResolvedValueOnce(jsonResponse({}));
     await call();

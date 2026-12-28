@@ -35,6 +35,12 @@ vi.mock("../components/SliceViewer", () => ({
   ),
 }));
 
+// Stub the gather viewer (needs zarrita); keep the real isGather.
+vi.mock("../components/GatherViewer", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../components/GatherViewer")>()),
+  default: (props: { volume: VolumeInfo }) => <div data-testid="gather-viewer" data-volume={props.volume.store_path} />,
+}));
+
 // Stub useManifest
 const mockUseManifest = vi.fn();
 vi.mock("../hooks/useManifest", () => ({
@@ -237,5 +243,20 @@ describe("RunViewer", () => {
       "data-slice-index",
       "30"
     );
+  });
+
+  it("shows pre-stack gathers in their own viewer, never in the 3-D slice viewer", () => {
+    const gather = mkVol({
+      name: "angle_gather",
+      store_path: "seismic/angle_gather_0101_0000.zarr",
+      shape: [21, 100, 100, 500],
+      dims: ["angle", "inline", "crossline", "time"],
+      attrs: { angle_min: 5, angle_max: 45, angle_step: 2 },
+    });
+    mockUseManifest.mockReturnValue({ data: [{ ...ENTRY, volumes: [VOL_NEAR, gather] }], loading: false, error: null });
+    render(<RunViewer folderId="seismic__20260517_abc-123" />);
+    expect(screen.getByTestId("gather-viewer")).toHaveAttribute("data-volume", gather.store_path);
+    expect(screen.getByTestId("slice-viewer")).toHaveAttribute("data-volume", "near");
+    expect(screen.queryByRole("option", { name: /angle_gather/ })).toBeNull();
   });
 });

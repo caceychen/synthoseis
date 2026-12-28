@@ -271,6 +271,7 @@ class SeismicVolume(Geomodel):
         # Calculate Raw RFC from rho, vp, vs using Zoeppritz & write to HdF
         self.create_rfc_volumes()
         self.add_weighted_noise(self.faults.faulted_depth_maps)
+        self.build_angle_gathers()
         if hasattr(self.cfg, "wavelets"):
             self.bandlimit_volumes_wavelets(n_wavelets=1)
         normalised_cumsum = self.postprocess_rfc_cubes(
@@ -288,6 +289,74 @@ class SeismicVolume(Geomodel):
                 )
             normalised_cumsum_rmo = self.apply_rmo(normalised_cumsum)
             self.apply_augmentations(normalised_cumsum_rmo, name="cumsum_RMO")
+
+    def build_angle_gathers(self):
+        """Write the opt-in pre-stack angle gather (config ``angle_gathers``).
+
+        For every gather angle: Zoeppritz PP reflectivity of the same elastic
+        model as the angle stacks, plus noise built from the stacks' two noise
+        fields and noise level (weighted cos^2 / sin^2 of the angle in radians),
+        then the stacks' Butterworth bandpass and lateral filter. Angles are
+        processed one at a time so memory stays at about one angle volume.
+        Amplitudes are scaled by one factor for the whole gather (mean
+        per-angle standard deviation = 100), which preserves AVO.
+        Draws no random numbers: stack outputs are unchanged.
+        """
+        settings = getattr(self.cfg, "angle_gathers", None) or {}
+        if not settings.get("enabled"):
+            return None
+        from math import cos, radians, sin
+
+        from datagenerator.output_writer import create_angle_gather_store, finalize_store
+
+        angles = settings["angles"]
+        vp = np.ascontiguousarray(self.vp[:], dtype=np.float32)
+        vs = np.ascontiguousarray(self.vs[:], dtype=np.float32)
+        rho = np.ascontiguousarray(self.rho[:], dtype=np.float32)
+        noise_0 = np.asarray(self.noise_0deg[:])
+        noise_45 = np.asarray(self.noise_45deg[:])
+        exact = getattr(self.cfg, "zoeppritz_form", "exact") == "exact"
+
+        seismic_dir = os.path.join(self.cfg.work_subfolder, "seismic")
+        os.makedirs(seismic_dir, exist_ok=True)
+        path = os.path.join(seismic_dir, f"angle_gather_{self.cfg.date_stamp}.zarr")
+        attrs = {
+            "description": "Pre-stack angle gather: bandlimited PP reflectivity with noise",
+            "sample_rate_ms": self.cfg.digi,
+            "angle_min": settings["angle_min"],
+            "angle_max": settings["angle_max"],
+            "angle_step": settings["angle_step"],
+            "bandpass_low_hz": float(self.cfg.lowfreq),
+            "bandpass_high_hz": float(self.cfg.highfreq),
+            "bandpass_order": int(self.cfg.order),
+            "sn_db": float(self.cfg.sn_db),
+            "lateral_filter_size": int(self.cfg.lateral_filter_size),
+            "zoeppritz_form": getattr(self.cfg, "zoeppritz_form", "exact"),
+        }
+        gather = create_angle_gather_store(path, angles, self.rfc_raw.shape[1:], attrs=attrs)
+        stds = []
+        for n, angle in enumerate(angles):
+            out = np.zeros((1, *self.rfc_raw.shape[1:]), dtype=np.float32)
+            _numba_compute_rfc(vp, vs, rho, (angle,), out, exact=exact)
+            theta = radians(angle)
+            noise = noise_0 * cos(theta) ** 2 + noise_45 * sin(theta) ** 2
+            out[0] += (noise * (self.noise_data_std / noise.std()) / self.noise_std_ratio).astype(np.float32)
+            out = self.apply_bandlimits(out)
+            if self.cfg.lateral_filter_size > 1:
+                out = self.apply_lateral_filter(out)
+            stds.append(float(out.std()))
+            gather[n, ...] = out[0]
+        scale = 100.0 / np.mean(stds) if np.mean(stds) > 0 else 1.0
+        for n in range(len(angles)):
+            gather[n, ...] = gather[n, ...] * np.float32(scale)
+        finalize_store(path)
+        self.cfg.write_to_logfile(
+            f"angle_gather_angles: {list(angles)}",
+            mainkey="model_parameters",
+            subkey="angle_gather_angles",
+            val=list(angles),
+        )
+        return path
 
     def write_ava_label_volumes(self, final_data):
         """Write measured AVA labels and AVA semantics (opt-in ``ava_labels``).
@@ -578,6 +647,9 @@ class SeismicVolume(Geomodel):
             != 0.0
         ]
         data_std = data_below_seafloor.std()
+        # Kept for the angle gathers, which reuse this noise level and these noise fields.
+        self.noise_data_std = data_std
+        self.noise_std_ratio = std_ratio
 
         # Create array to store the 3D noise model for each angle
         noise3d_cubes = np.zeros(self.rfc_raw.shape, dtype=self.rfc_raw.dtype)

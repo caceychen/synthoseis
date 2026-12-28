@@ -18,6 +18,8 @@ Dashboard review routes (contract: docs/dashboard-review-api.md):
   POST /api/preview/avo              - AVO intercept/gradient      (synchronous)
   POST /api/preview/wavelet          - Ricker wavelet + spectrum   (synchronous)
   POST /api/preview/wedge            - Wedge gather                (synchronous)
+  POST /api/preview/bandpass         - Production bandpass response (synchronous)
+  POST /api/preview/gather           - Pre-stack angle gather of one reservoir (synchronous)
   POST /api/preview/geometry         - Start real-pipeline geometry preview (background job, 202)
   GET  /api/preview/geometry/{job}   - Job status / result (queued|running|complete|failed|timeout|cancelled)
   DELETE /api/preview/geometry/{job} - Cancel a geometry preview job

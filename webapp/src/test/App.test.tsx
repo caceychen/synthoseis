@@ -17,8 +17,8 @@ vi.mock("../components/RunViewer", () => ({
     <div data-testid="run-viewer" data-folder-id={folderId} />
   ),
 }));
-vi.mock("../components/LaunchPanel", () => ({
-  default: () => <div data-testid="launch-panel" />,
+vi.mock("../components/DesignPanel", () => ({
+  default: () => <div data-testid="design-panel" />,
 }));
 vi.mock("../components/RunsPanel", () => ({
   default: () => <div data-testid="runs-panel" />,
@@ -37,9 +37,6 @@ vi.mock("../components/RunCompare", () => ({
     <div data-testid="run-compare" data-a={initialA} data-b={initialB} />
   ),
 }));
-vi.mock("../components/PreviewPanel", () => ({
-  default: () => <div data-testid="preview-panel" />,
-}));
 
 import App from "../App";
 
@@ -48,23 +45,16 @@ describe("App — hash-based router", () => {
     window.location.hash = "";
   });
 
-  it("renders ProjectDashboard for empty hash", () => {
-    window.location.hash = "";
+  it.each(["", "#/", "#/launch", "#/preview"])("renders DesignPanel for %j", (hash) => {
+    window.location.hash = hash;
     render(<App />);
-    expect(screen.getByTestId("project-dashboard")).toBeInTheDocument();
+    expect(screen.getByTestId("design-panel")).toBeInTheDocument();
   });
 
-  it("renders ProjectDashboard for #/", () => {
-    window.location.hash = "#/";
+  it("renders ProjectDashboard (results) for #/results", () => {
+    window.location.hash = "#/results";
     render(<App />);
-    // hashchange not fired during render — re-render reflects initial hash
     expect(screen.getByTestId("project-dashboard")).toBeInTheDocument();
-  });
-
-  it("renders LaunchPanel for #/launch", () => {
-    window.location.hash = "#/launch";
-    render(<App />);
-    expect(screen.getByTestId("launch-panel")).toBeInTheDocument();
   });
 
   it("renders RunsPanel for #/runs", () => {
@@ -89,30 +79,29 @@ describe("App — hash-based router", () => {
     expect(viewer).toHaveAttribute("data-folder-id", "seismic__20260517_abc");
   });
 
-  it("switches to LaunchPanel on hashchange event", () => {
+  it("switches page on hashchange event", () => {
     window.location.hash = "#/runs";
     render(<App />);
     expect(screen.getByTestId("runs-panel")).toBeInTheDocument();
 
     act(() => {
-      window.location.hash = "#/launch";
+      window.location.hash = "#/results";
       window.dispatchEvent(new Event("hashchange"));
     });
 
-    expect(screen.getByTestId("launch-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("project-dashboard")).toBeInTheDocument();
   });
 
-  it("renders Synthoseis nav with Viewer / Runs / Launch links", () => {
+  it("has Design & Generate / Results / Runs / Compare nav links", () => {
     window.location.hash = "";
     render(<App />);
     expect(screen.getByText("Synthoseis")).toBeInTheDocument();
     // Blueprint AnchorButton renders as <a role="button">, not role="link"
-    const viewer = screen.getByRole("button", { name: /viewer/i });
-    const runs   = screen.getByRole("button", { name: /^runs$/i });
-    const launch = screen.getByRole("button", { name: /launch/i });
-    expect(viewer.closest("a")).toHaveAttribute("href", "#/");
-    expect(runs.closest("a")).toHaveAttribute("href", "#/runs");
-    expect(launch.closest("a")).toHaveAttribute("href", "#/launch");
+    const link = (name: RegExp) => screen.getByRole("button", { name }).closest("a");
+    expect(link(/design & generate/i)).toHaveAttribute("href", "#/");
+    expect(link(/^results$/i)).toHaveAttribute("href", "#/results");
+    expect(link(/^runs$/i)).toHaveAttribute("href", "#/runs");
+    expect(link(/^compare$/i)).toHaveAttribute("href", "#/compare");
   });
 
   it("renders RunReview for #/runs/:runId/review", () => {
@@ -135,16 +124,4 @@ describe("App — hash-based router", () => {
     expect(screen.getByTestId("run-compare")).toHaveAttribute("data-a", "");
   });
 
-  it("renders PreviewPanel for #/preview", () => {
-    window.location.hash = "#/preview";
-    render(<App />);
-    expect(screen.getByTestId("preview-panel")).toBeInTheDocument();
-  });
-
-  it("has Compare and Preview nav links", () => {
-    window.location.hash = "";
-    render(<App />);
-    expect(screen.getByRole("button", { name: /^compare$/i }).closest("a")).toHaveAttribute("href", "#/compare");
-    expect(screen.getByRole("button", { name: /^preview$/i }).closest("a")).toHaveAttribute("href", "#/preview");
-  });
 });

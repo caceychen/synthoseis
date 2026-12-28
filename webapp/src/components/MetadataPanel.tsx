@@ -1,6 +1,8 @@
 import React from "react";
-import { Tabs, Tab, HTMLTable } from "@blueprintjs/core";
+import { Tabs, Tab, HTMLTable, Switch } from "@blueprintjs/core";
 import type { ManifestEntry, VolumeInfo } from "../types/manifest";
+import { formatValue, parametersForVolume } from "./volumeParameters";
+import { RESULTS } from "./resultInputs";
 
 interface MetadataPanelProps {
   entry: ManifestEntry;
@@ -16,7 +18,7 @@ export default function MetadataPanel({
       <Tab
         id="parameters"
         title="Parameters"
-        panel={<ParametersTab parameters={entry.parameters} />}
+        panel={<UsedParameters entry={entry} selectedVolume={selectedVolume} />}
       />
       <Tab
         id="volumes"
@@ -24,6 +26,64 @@ export default function MetadataPanel({
         panel={<VolumesTab volumes={entry.volumes} selected={selectedVolume} />}
       />
     </Tabs>
+  );
+}
+
+function KeyValues({ rows }: { rows: Array<[string, unknown]> }) {
+  return (
+    <HTMLTable compact striped style={{ width: "100%", fontSize: 12 }}>
+      <tbody>
+        {rows.map(([k, v]) => (
+          <tr key={k}>
+            <td>
+              <code>{k}</code>
+            </td>
+            <td style={{ wordBreak: "break-word" }}>{formatValue(v)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </HTMLTable>
+  );
+}
+
+/** Only the parameters that produced the selected volume, with a switch to show everything. */
+function UsedParameters({ entry, selectedVolume }: MetadataPanelProps): React.ReactElement {
+  const [showAll, setShowAll] = React.useState(false);
+  const used = selectedVolume ? parametersForVolume(entry, selectedVolume) : null;
+  if (!used || showAll) {
+    return (
+      <>
+        {used && <Switch label="Show all run parameters" checked={showAll} onChange={() => setShowAll(false)} />}
+        <ParametersTab parameters={entry.parameters} />
+      </>
+    );
+  }
+  const angle = selectedVolume?.attrs?.angle_deg;
+  return (
+    <div style={{ fontSize: 12 }}>
+      <Switch label="Show all run parameters" checked={showAll} onChange={() => setShowAll(true)} />
+      <p style={{ color: "#8a9ba8", margin: "0 0 6px" }}>
+        <strong style={{ color: "#f5f8fa" }}>{used.result.title}</strong>
+        {angle !== undefined && <> at {String(angle)}°</>}
+        {used.result.builtFrom.length > 0 && (
+          <> · built from {used.result.builtFrom.map((id) => RESULTS[id].title.toLowerCase()).join(" and ")}</>
+        )}
+      </p>
+      <h6 className="bp5-heading" style={{ margin: "8px 0 4px" }}>Inputs set for the run</h6>
+      {used.inputs.length > 0 ? (
+        <KeyValues rows={used.inputs} />
+      ) : (
+        <p style={{ color: "#8a9ba8", fontStyle: "italic" }}>
+          This run has no stored config (it was generated before run metadata was recorded).
+        </p>
+      )}
+      <h6 className="bp5-heading" style={{ margin: "12px 0 4px" }}>Values drawn or measured in this run</h6>
+      {used.realised.length > 0 ? (
+        <KeyValues rows={used.realised} />
+      ) : (
+        <p style={{ color: "#8a9ba8", fontStyle: "italic" }}>None recorded for this output.</p>
+      )}
+    </div>
   );
 }
 

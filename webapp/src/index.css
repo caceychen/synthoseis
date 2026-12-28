@@ -31,3 +31,17 @@ body {
   min-height: 100vh;
   background-color: #1c2127;
 }
+
+.app-navbar {
+  display: flex;
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 50px;
+}
+
+.app-navbar .bp5-navbar-group {
+  float: none;
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 50px;
+}

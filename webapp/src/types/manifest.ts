@@ -9,8 +9,8 @@ export interface VolumeInfo {
   variable: string;
   /** UI group: "Seismic" | "Geology" | "Horizons" | "Closures" | "QC" */
   group: string;
-  /** Array shape as [inline, crossline, time|horizon] */
-  shape: [number, number, number];
+  /** Array shape: [inline, crossline, time|horizon]; gathers: [angle, inline, crossline, time] */
+  shape: number[];
   /** numpy dtype string, e.g. "float32" */
   dtype: string;
   /** Dimension names, e.g. ["inline", "crossline", "time"] */
@@ -34,6 +34,10 @@ export interface ManifestEntry {
   cube_shape: number[];
   /** All discovered volumes for this run */
   volumes: VolumeInfo[];
-  /** Flat key/value parameters from parameters.db */
+  /** Flat key/value parameters from parameters.db (values drawn or measured during the run) */
   parameters: Record<string, string>;
+  /** Config the run was generated from (empty for runs without stamped metadata) */
+  config?: Record<string, unknown>;
+  /** Seed passed to the run, if any */
+  seed?: number | null;
 }

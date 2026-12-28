@@ -206,3 +206,14 @@ def test_other_422_responses_also_carry_fields_map(dash_client):
     resp = dash_client.post("/api/runs", json={"project": "x"})
     assert resp.status_code == 422
     assert resp.json()["fields"]["cube_shape"] == "Field required"
+
+
+def test_work_folder_equal_to_project_folder_is_not_warned(tmp_path):
+    """POST /api/runs creates project_folder before the run, so it is a valid work_folder."""
+    from api.validation import validate_config
+
+    folder = str(tmp_path / "not_yet_created")
+    res = validate_config({"project_folder": folder, "work_folder": folder})
+    assert "work_folder" not in res["warnings"]
+    res = validate_config({"project_folder": str(tmp_path), "work_folder": folder})
+    assert "work_folder" in res["warnings"]

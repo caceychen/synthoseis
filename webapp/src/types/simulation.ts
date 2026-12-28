@@ -9,6 +9,14 @@ export interface SandFraction {
   max: number;
 }
 
+/** Opt-in pre-stack angle gathers: one trace per angle from angle_min to angle_max. */
+export interface AngleGatherSettings {
+  enabled: boolean;
+  angle_min: number;
+  angle_max: number;
+  angle_step: number;
+}
+
 export interface SimulationConfig {
   project: string;
   project_folder: string;
@@ -52,6 +60,8 @@ export interface SimulationConfig {
   multiprocess_bp: boolean;
   model_store_in_memory: boolean;
   cleanup_intermediates: boolean;
+  zoeppritz_form?: "legacy" | "exact";
+  angle_gathers?: AngleGatherSettings;
 }
 
 export interface RunRecord {

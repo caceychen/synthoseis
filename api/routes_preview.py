@@ -66,6 +66,13 @@ class ManualLayers(_Req):
     lower_shale: LayerProps
 
 
+class BandpassRequest(_Req):
+    bandwidth_low: list[float] = Field(default=[3.0, 6.0], min_length=2, max_length=2)
+    bandwidth_high: list[float] = Field(default=[20.0, 35.0], min_length=2, max_length=2)
+    bandwidth_ord: int = Field(4, ge=1, le=8)
+    digi: float = Field(4, gt=0, le=16, description="sample interval, ms")
+
+
 class WedgeRequest(_Req):
     rpm: str | None = "example"
     depth_m: float = Field(2000, ge=0, le=20000)
@@ -81,6 +88,25 @@ class WedgeRequest(_Req):
     layers: ManualLayers | None = Field(
         default=None, description="Overrides the RPM-derived shale/reservoir/shale properties"
     )
+    #: When all three are given the wedge uses the pipeline bandpass (middle of both ranges)
+    #: instead of the Ricker wavelet.
+    bandwidth_low: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    bandwidth_high: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    bandwidth_ord: int | None = Field(default=None, ge=1, le=8)
+
+
+class GatherRequest(_Req):
+    rpm: str = "example"
+    depth_m: float = Field(2000, ge=0, le=20000)
+    fluid: str = "gas"
+    thickness_ms: float = Field(20, ge=0, le=200)
+    angle_min: float = 5
+    angle_max: float = 45
+    angle_step: float = 2
+    bandwidth_low: list[float] = Field(default=[3.0, 6.0], min_length=2, max_length=2)
+    bandwidth_high: list[float] = Field(default=[20.0, 35.0], min_length=2, max_length=2)
+    bandwidth_ord: int = Field(4, ge=1, le=8)
+    digi: float = Field(4, gt=0, le=16, description="sample interval, ms")
 
 
 def _check_angles(angles: list[float], field: str = "incident_angles") -> None:
@@ -134,12 +160,40 @@ def preview_wedge(req: WedgeRequest) -> dict[str, Any]:
     layers = None
     if req.layers is not None:
         layers = {k: getattr(req.layers, k).as_tuple() for k in ("upper_shale", "reservoir", "lower_shale")}
+    bp = None
+    if req.bandwidth_low is not None and req.bandwidth_high is not None and req.bandwidth_ord is not None:
+        bp = physics.typical_bandpass(req.bandwidth_low, req.bandwidth_high, req.bandwidth_ord)
     return _physics_call(
         physics.wedge,
         rpm_name=req.rpm, depth_m=req.depth_m, fluid=req.fluid, angles_deg=req.incident_angles,
         min_thickness_ms=req.min_thickness_ms, max_thickness_ms=req.max_thickness_ms,
         n_traces=req.n_traces, n_samples=req.n_samples, reservoir_top_sample=req.reservoir_top_sample,
-        digi_ms=req.digi, wavelet_hz=req.wavelet_hz, layers=layers,
+        digi_ms=req.digi, wavelet_hz=req.wavelet_hz, layers=layers, bandpass_filter=bp,
+    )
+
+
+@router.post("/bandpass")
+def preview_bandpass(req: BandpassRequest) -> dict[str, Any]:
+    """Impulse response and gain of the pipeline bandpass at the widest / typical / narrowest cuts."""
+    return _physics_call(
+        physics.bandpass, bandwidth_low=req.bandwidth_low, bandwidth_high=req.bandwidth_high,
+        order=req.bandwidth_ord, digi_ms=req.digi,
+    )
+
+
+@router.post("/gather")
+def preview_gather(req: GatherRequest) -> dict[str, Any]:
+    """Pre-stack angle gather (one trace per angle) of one reservoir, pipeline bandpass, no noise."""
+    from datagenerator.angle_gathers import angle_gather_errors, gather_angles
+
+    settings = {"enabled": True, "angle_min": req.angle_min, "angle_max": req.angle_max, "angle_step": req.angle_step}
+    for key, msg in angle_gather_errors(settings).items():
+        _raise_field(key.split(".", 1)[-1], msg)
+    return _physics_call(
+        physics.angle_gather,
+        rpm_name=req.rpm, depth_m=req.depth_m, fluid=req.fluid, thickness_ms=req.thickness_ms,
+        angles_deg=list(gather_angles(req.angle_min, req.angle_max, req.angle_step)), digi_ms=req.digi,
+        bandpass_filter=physics.typical_bandpass(req.bandwidth_low, req.bandwidth_high, req.bandwidth_ord),
     )
 
 

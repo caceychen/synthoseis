@@ -9,19 +9,17 @@ import {
 } from "@blueprintjs/core";
 import ProjectDashboard from "./components/ProjectDashboard";
 import RunViewer from "./components/RunViewer";
-import LaunchPanel from "./components/LaunchPanel";
+import DesignPanel from "./components/DesignPanel";
 import RunsPanel from "./components/RunsPanel";
 import LogViewer from "./components/LogViewer";
 import RunReview from "./components/RunReview";
 import RunCompare from "./components/RunCompare";
-import PreviewPanel from "./components/PreviewPanel";
 
 /**
  * Hash-based router:
- *   #/                       → ProjectDashboard
+ *   #/  (also #/launch, #/preview) → DesignPanel (design, preview, generate)
+ *   #/results                → ProjectDashboard (outputs of a project folder)
  *   #/run/:folderId          → RunViewer
- *   #/launch                 → LaunchPanel (configure + launch)
- *   #/preview                → PreviewPanel (physics + geometry preview)
  *   #/runs                   → RunsPanel
  *   #/runs/:runId/logs       → LogViewer
  *   #/runs/:runId/review     → RunReview
@@ -57,11 +55,8 @@ function App(): React.ReactElement {
       const q = new URLSearchParams(compareMatch[1] ?? "");
       return <RunCompare initialA={q.get("a") ?? ""} initialB={q.get("b") ?? ""} />;
     }
-    if (hash === "#/preview") {
-      return <PreviewPanel />;
-    }
-    if (hash === "#/launch") {
-      return <LaunchPanel />;
+    if (hash === "#/results") {
+      return <ProjectDashboard />;
     }
     if (hash === "#/runs") {
       return <RunsPanel />;
@@ -70,32 +65,29 @@ function App(): React.ReactElement {
       const folderId = decodeURIComponent(runMatch[1]);
       return <RunViewer folderId={folderId} />;
     }
-    // Default
-    return <ProjectDashboard />;
+    // Default (and the former #/launch and #/preview pages)
+    return <DesignPanel />;
   }
 
   return (
     <>
-      <Navbar>
+      <Navbar className="app-navbar">
         <NavbarGroup align={Alignment.LEFT}>
           <NavbarHeading>Synthoseis</NavbarHeading>
           <NavbarDivider />
         </NavbarGroup>
-        <NavbarGroup align={Alignment.RIGHT}>
-          <AnchorButton href="#/" minimal icon="eye-open">
-            Viewer
+        <NavbarGroup align={Alignment.RIGHT} role="navigation" aria-label="Main navigation">
+          <AnchorButton href="#/" minimal icon="build">
+            Design &amp; Generate
+          </AnchorButton>
+          <AnchorButton href="#/results" minimal icon="eye-open">
+            Results
           </AnchorButton>
           <AnchorButton href="#/runs" minimal icon="history">
             Runs
           </AnchorButton>
           <AnchorButton href="#/compare" minimal icon="comparison">
             Compare
-          </AnchorButton>
-          <AnchorButton href="#/preview" minimal icon="predictive-analysis">
-            Preview
-          </AnchorButton>
-          <AnchorButton href="#/launch" minimal icon="settings">
-            Configure &amp; Launch
           </AnchorButton>
         </NavbarGroup>
       </Navbar>

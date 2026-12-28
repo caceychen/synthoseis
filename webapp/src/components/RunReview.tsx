@@ -25,6 +25,7 @@ import { ApiError, exportParametersUrl, fetchRunSummary } from "../api/client";
 import type { RunArray, RunSummary, SeedSource } from "../types/review";
 import type { VolumeInfo } from "../types/manifest";
 import SliceExplorer from "./SliceExplorer";
+import GatherViewer, { isGather } from "./GatherViewer";
 import { preferredVolume } from "./sliceUtils";
 import { statusIntent } from "./status";
 import { formatParam, formatTimestamp as formatDate, scrollToEnd } from "./format";
@@ -61,7 +62,7 @@ export function arrayToVolume(a: RunArray): VolumeInfo {
     store_path: a.store_path,
     variable: a.variable,
     group: a.group,
-    shape: [a.shape[0], a.shape[1], a.shape[2]],
+    shape: [...a.shape],
     dtype: a.dtype ?? "",
     dims: a.dims,
     chunks: [],
@@ -179,6 +180,7 @@ export default function RunReview({ runId }: RunReviewProps): React.ReactElement
   }
 
   const volumes = summary.output.arrays.filter((a) => a.shape.length === 3).map(arrayToVolume);
+  const gathers = summary.output.arrays.map(arrayToVolume).filter(isGather);
   const digi = typeof summary.config.digi === "number" ? summary.config.digi : undefined;
   const byGroup = summary.output.arrays.reduce<Record<string, number>>((acc, a) => {
     acc[a.group] = (acc[a.group] ?? 0) + 1;
@@ -399,6 +401,14 @@ export default function RunReview({ runId }: RunReviewProps): React.ReactElement
           />
         </Card>
       )}
+
+      {summary.output.folder &&
+        gathers.map((g) => (
+          <Card key={g.store_path} elevation={Elevation.ONE} style={{ marginBottom: 16 }}>
+            <h4 className="bp5-heading">Pre-stack angle gather</h4>
+            <GatherViewer folderPath={summary.output.folder!} volume={g} sampleRateMs={digi} />
+          </Card>
+        ))}
 
       {/* Arrays + full config */}
       <Card elevation={Elevation.ONE} style={{ marginBottom: 16 }}>
