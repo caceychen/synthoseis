@@ -33,6 +33,9 @@ fn master_cfg(c: &E2eConfig) -> E2eConfig {
     c.time.legacy_filter_edges = true;
     // ... and the physical rock physics (gassmann spec §7).
     c.rock_physics.legacy_rock_physics = true;
+    c.rock_physics.legacy_fold_geometry = true;
+    // ... and NMO stretch (roadmap item 8a, on by default).
+    c.time.nmo_stretch = false;
     c
 }
 
@@ -52,7 +55,7 @@ fn case(
         inline_count: shape[0],
         crossline_count: shape[1],
         samples: shape[2],
-        faults: FaultConfig::with_count(faults),
+        faults: FaultConfig::legacy_with_count(faults),
         rock_physics: RockPhysicsConfig {
             sand_layer_fraction: sand,
             ..RockPhysicsConfig::default()

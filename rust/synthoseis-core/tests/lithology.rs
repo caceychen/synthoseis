@@ -298,7 +298,7 @@ fn chain_is_prefix_stable_deterministic_and_validated() {
 }
 
 fn layered(seed: u64, shape: [usize; 3], rp: RockPhysicsConfig) -> E2eConfig {
-    E2eConfig {
+    E2eConfig { maps_cache: Default::default(),
         time: synthoseis_core::TimeConfig::legacy(),
         seed,
         inline_count: shape[0],
@@ -306,7 +306,7 @@ fn layered(seed: u64, shape: [usize; 3], rp: RockPhysicsConfig) -> E2eConfig {
         samples: shape[2],
         store_path: None,
         chunk_shape: Some([16, 16, shape[2]]),
-        faults: FaultConfig::with_count(4),
+        faults: FaultConfig::legacy_with_count(4),
         filters: FilterConfig::default(),
         // Pinned master b4f4259 scenarios and goldens: no salt
         // (tests/salt.rs covers salt).
@@ -374,6 +374,7 @@ fn model_uses_markov_lithology_end_to_end() {
                 closure_minimum: synthoseis_core::ClosureMinimum::LEGACY,
                 // ... and the physical rock physics (gassmann spec §7).
                 legacy_rock_physics: true,
+                legacy_fold_geometry: true,
                 ..rp
             },
         ))

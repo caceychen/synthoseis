@@ -3,17 +3,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use synthoseis_closures::{filter_labels_by_min_voxels, relabel_consecutive};
 use synthoseis_geo::faults::{
-    sample_random_faults, FaultModel, FaultTile, RandomFaultConfig, ReachMode, Seabed,
+    sample_random_faults, FaultKinematics, FaultModel, FaultTile, HeaveParams, RandomFaultConfig,
+    ReachMode, Seabed, TipParams,
 };
 use synthoseis_geo::fill_layer_labels;
 use synthoseis_io::{CreateConfig, Dimension, MdioStore};
 use synthoseis_rpm::RpmExampleTrends;
 
 use crate::parity;
+use crate::pipeline::{E2eConfig, E2eReport, E2eVolumes, DEPTH_PER_SAMPLE};
 use crate::rock_physics::{elastic_model, ElasticModel};
-use crate::pipeline::{
-    E2eConfig, E2eReport, E2eVolumes, DEPTH_PER_SAMPLE,
-};
 
 /// Peak temporary buffer bytes during fused generation / streaming write.
 #[derive(Debug, Clone, Default)]
@@ -80,28 +79,157 @@ pub fn default_subvolume_chunks(shape: [usize; 3]) -> [usize; 3] {
 /// Label generation — bit-identical to the geo+closures section of
 /// [`crate::pipeline::generate_tiny_cube`].
 pub fn generate_labels(cfg: &E2eConfig) -> (Vec<u8>, [usize; 3]) {
+    generate_labels_warp(cfg, None)
+}
+
+/// [`generate_labels`]; with `index` (post-fault salt drag only, see
+/// [`E2eConfig::salt_post_fault_drag`]) it also returns the source cell of
+/// the drag warp per output voxel (`(ni, nj, nk)`; left empty otherwise).
+pub fn generate_labels_warp(
+    cfg: &E2eConfig,
+    index: Option<&mut Vec<u32>>,
+) -> (Vec<u8>, [usize; 3]) {
     GENERATE_LABELS_CALLS.fetch_add(1, Ordering::SeqCst);
     let [ni, nj, nk] = cfg.shape();
     assert!(nk >= 2, "need at least 2 samples for reflectivity");
+    let (mut labels, maps, _nh, raw) = faulted_labels_before_drag(cfg);
+    apply_salt_drag_warp(cfg, &maps, raw, &mut labels, index);
+    (labels, [ni, nj, nk])
+}
 
+/// The faulted labels before the post-fault salt drag warp (the warp's
+/// source; tests only).
+#[doc(hidden)]
+pub fn faulted_labels_undragged(cfg: &E2eConfig) -> Vec<u8> {
+    faulted_labels_before_drag(cfg).0
+}
+
+#[allow(clippy::type_complexity)]
+fn faulted_labels_before_drag(
+    cfg: &E2eConfig,
+) -> (Vec<u8>, Vec<f64>, usize, Option<[u8; 256]>) {
+    let [ni, nj, nk] = cfg.shape();
     let (maps, nh) = toy_horizon_maps(cfg);
     let mut labels = fill_layer_labels(&maps, [ni, nj, nh], nk);
 
-    let as_i32: Vec<i32> = labels
-        .iter()
-        .map(|&v| if v == 255 { 0 } else { (v as i32) + 1 })
-        .collect();
-    let (_vals, relabeled) = relabel_consecutive(&as_i32);
-    let filtered = filter_labels_by_min_voxels(&relabeled, 1);
-    for (dst, &src) in labels.iter_mut().zip(filtered.iter()) {
-        *dst = if src == 0 {
-            255
-        } else {
-            (src - 1).clamp(0, 254) as u8
-        };
+    {
+        // Scoped: the voxel-sized i32 scratch is freed before the drag
+        // offsets and the warp allocate (peak RSS, #61 M2).
+        let as_i32: Vec<i32> = labels
+            .iter()
+            .map(|&v| if v == 255 { 0 } else { (v as i32) + 1 })
+            .collect();
+        let (_vals, relabeled) = relabel_consecutive(&as_i32);
+        drop(as_i32);
+        let filtered = filter_labels_by_min_voxels(&relabeled, 1);
+        drop(relabeled);
+        for (dst, &src) in labels.iter_mut().zip(filtered.iter()) {
+            *dst = if src == 0 {
+                255
+            } else {
+                (src - 1).clamp(0, 254) as u8
+            };
+        }
     }
+    let raw = salt_drag_raw_intervals(cfg, &maps, nh, nk);
     apply_faults_to_labels(cfg, &maps, nh, &mut labels);
-    (labels, [ni, nj, nk])
+    (labels, maps, nh, raw)
+}
+
+/// Label → interval table for [`apply_salt_drag_warp`] (`None` unless
+/// [`E2eConfig::salt_post_fault_drag`]): the relabelled `labels` against
+/// the raw interval fill of `maps`. The faulting gather only moves labels,
+/// so the table of the unfaulted fill holds after it. 255 = no interval.
+pub(crate) fn salt_drag_raw_intervals(
+    cfg: &E2eConfig,
+    maps: &[f64],
+    nh: usize,
+    nk: usize,
+) -> Option<[u8; 256]> {
+    if !cfg.salt_post_fault_drag() {
+        return None;
+    }
+    let [ni, nj, _] = cfg.shape();
+    // One inline row at a time: the fill is per column, so the values
+    // present are the same as in the full cube, without a cube-sized copy.
+    let mut present = [false; 256];
+    for i in 0..ni {
+        let row = &maps[i * nj * nh..(i + 1) * nj * nh];
+        for v in fill_layer_labels(row, [1, nj, nh], nk) {
+            present[v as usize] = true;
+        }
+    }
+    Some(drag_label_table(&present))
+}
+
+/// The table of [`generate_labels`]' relabelling (`v + 1`, 255 → 0,
+/// consecutive ranks, no size filter at 1 voxel, then `− 1`) from the set
+/// of raw interval values present, without a voxel-sized scratch copy.
+fn drag_label_table(present: &[bool; 256]) -> [u8; 256] {
+    // Rank of `v + 1` among the present codes; code 0 (raw 255) ranks first.
+    let mut rank = usize::from(present[255]);
+    let mut table = [u8::MAX; 256];
+    for r in 0..255usize {
+        if present[r] {
+            if rank >= 1 {
+                table[(rank - 1).min(254)] = r as u8;
+            }
+            rank += 1;
+        }
+    }
+    table
+}
+
+/// Test hook: the layer label → interval (top horizon) table the post-fault
+/// drag uses, `None` unless [`E2eConfig::salt_post_fault_drag`].
+#[doc(hidden)]
+pub fn salt_drag_label_table(cfg: &E2eConfig) -> Option<[u8; 256]> {
+    let (maps, nh) = toy_horizon_maps(cfg);
+    salt_drag_raw_intervals(cfg, &maps, nh, cfg.shape()[2])
+}
+
+/// Test hook: the undragged maps the post-fault drag keys `D` by.
+#[doc(hidden)]
+pub fn salt_drag_maps(cfg: &E2eConfig) -> Vec<f64> {
+    toy_horizon_maps(cfg).0
+}
+
+/// Post-fault salt drag (spec-salt-fault-order option B): stretch each
+/// output column of the faulted `labels` by the drag offsets of the
+/// undragged maps ([`crate::salt::drag_warp_labels`]). `table` maps layer
+/// labels to intervals, from [`salt_drag_raw_intervals`].
+pub(crate) fn apply_salt_drag_warp(
+    cfg: &E2eConfig,
+    maps: &[f64],
+    table: Option<[u8; 256]>,
+    labels: &mut [u8],
+    index: Option<&mut Vec<u32>>,
+) {
+    let Some(table) = table else {
+        return;
+    };
+    let Some(d) = salt_drag_offsets(cfg) else {
+        return;
+    };
+    let [ni, nj, nk] = cfg.shape();
+    let nh = d.len() / (ni * nj);
+    crate::salt::drag_warp_labels(labels, [ni, nj, nk], &d, maps, nh, &table, index);
+}
+
+/// Drag offsets `D` of the undragged maps against the salt body
+/// ([`crate::salt::drag_offsets`]), `(ni, nj, nh)`; `None` without salt.
+pub fn salt_drag_offsets(cfg: &E2eConfig) -> Option<Vec<f64>> {
+    // Not cached: `(ni, nj, nh)` f64 would outlive the warp and grow the
+    // run's peak with the cube (Strata, #61 M2).
+    let (maps, nh) = toy_horizon_maps(cfg);
+    let body = crate::salt::salt_body_from_maps(cfg, &maps, nh)?;
+    let [ni, nj, _] = cfg.shape();
+    Some(crate::salt::drag_offsets(
+        &maps,
+        [ni, nj, nh],
+        &body,
+        cfg.rock_physics.salt_smooth_all_horizons,
+    ))
 }
 
 /// Toy horizon stack `(ni, nj, nh)` shared by label generation, the fault
@@ -109,17 +237,106 @@ pub fn generate_labels(cfg: &E2eConfig) -> (Vec<u8>, [usize; 3]) {
 /// [`crate::toy_geometry`]. `--legacy-toy-depth` always uses the planar
 /// master geometry.
 pub(crate) fn toy_horizon_maps(cfg: &E2eConfig) -> (Vec<f64>, usize) {
+    if let Some(c) = crate::geometry_cache::GeometryCache::get(cfg) {
+        return c.maps.clone();
+    }
     match cfg.effective_geometry() {
         crate::toy_geometry::ToyGeometry::Planar => {
             crate::toy_geometry::planar_horizon_maps(cfg.seed, cfg.shape())
         }
         crate::toy_geometry::ToyGeometry::Layered => {
-            let (maps, nh) = crate::toy_geometry::layered_horizon_maps(cfg.seed, cfg.shape());
+            toy_horizon_maps_from(cfg, &layered_base_maps(cfg))
+        }
+    }
+}
+
+/// Production and continuous layered maps before salt drag, from one
+/// layered stack.
+pub(crate) type BaseMaps = (
+    (Vec<f64>, usize),
+    (Vec<f64>, usize),
+    Vec<crate::unconformity::UnconformityRecord>,
+);
+
+pub(crate) fn layered_base_maps(cfg: &E2eConfig) -> BaseMaps {
+    crate::toy_geometry::layered_horizon_maps_both(
+        cfg.seed,
+        cfg.shape(),
+        cfg.rock_physics.fold_config(),
+        cfg.rock_physics.unconformity_config(),
+    )
+}
+
+/// Unconformity records of `cfg` (shallowest first; empty without any, with
+/// the planar geometry, or when every unconformity was skipped for lack of
+/// room). From the geometry cache when it is built.
+pub fn unconformity_records(
+    cfg: &E2eConfig,
+) -> std::sync::Arc<Vec<crate::unconformity::UnconformityRecord>> {
+    if let Some(c) = crate::geometry_cache::GeometryCache::get(cfg) {
+        return c.unconf.clone();
+    }
+    match cfg.effective_geometry() {
+        crate::toy_geometry::ToyGeometry::Planar => Default::default(),
+        crate::toy_geometry::ToyGeometry::Layered => {
+            if cfg.rock_physics.unconformity_config().is_none() {
+                return Default::default();
+            }
+            std::sync::Arc::new(layered_base_maps(cfg).2)
+        }
+    }
+}
+
+/// Whether any unconformity of `cfg` was applied (the run then writes
+/// `data/unconformity_labels`).
+pub fn unconformity_applied(cfg: &E2eConfig) -> bool {
+    cfg.rock_physics.unconformity_config().is_some()
+        && cfg.effective_geometry() == crate::toy_geometry::ToyGeometry::Layered
+        && crate::unconformity::applied(&unconformity_records(cfg))
+            .next()
+            .is_some()
+}
+
+/// `interval_sand` of `cfg` with the shale seal of its unconformities
+/// (spec §3.7). Identical to `interval_sand` without an applied one.
+pub fn sealed_interval_sand(cfg: &E2eConfig, n: usize) -> Vec<bool> {
+    let rp = &cfg.rock_physics;
+    let mut sand = crate::lithology::interval_sand(
+        cfg.effective_lithology(),
+        cfg.seed,
+        n,
+        rp.sand_layer_fraction,
+        rp.sand_layer_thickness,
+    );
+    if rp.unconformity_shale != crate::lithology::UnconformityShale::None
+        && rp.unconformity_config().is_some()
+    {
+        let recs = unconformity_records(cfg);
+        let surfaces: Vec<usize> = crate::unconformity::applied(&recs).map(|r| r.s).collect();
+        crate::lithology::apply_unconformity_seal(&mut sand, &surfaces, rp.unconformity_shale);
+    }
+    sand
+}
+
+/// [`toy_horizon_maps`] of the layered geometry from its base maps.
+pub(crate) fn toy_horizon_maps_from(cfg: &E2eConfig, base: &BaseMaps) -> (Vec<f64>, usize) {
+    {
+        {
+            let (maps, nh) = base.0.clone();
+            if cfg.salt_post_fault_drag() {
+                // Drag comes after faulting (`apply_salt_drag_warp`).
+                return (maps, nh);
+            }
             match crate::salt::salt_body_from_maps(cfg, &maps, nh) {
                 None => (maps, nh),
                 Some(body) => {
                     let [ni, nj, _] = cfg.shape();
-                    let mut dragged = crate::salt::drag_horizon_maps(&maps, [ni, nj, nh], &body, cfg.rock_physics.salt_smooth_all_horizons);
+                    let mut dragged = crate::salt::drag_horizon_maps(
+                        &maps,
+                        [ni, nj, nh],
+                        &body,
+                        cfg.rock_physics.salt_smooth_all_horizons,
+                    );
                     // Whole samples, as the layered geometry (see
                     // `layered_horizon_maps`); rounding keeps the order.
                     for v in &mut dragged {
@@ -146,35 +363,64 @@ pub(crate) fn toy_horizon_maps(cfg: &E2eConfig) -> (Vec<f64>, usize) {
 /// `round(continuous) == toy_horizon_maps(cfg)` exactly, so labels never
 /// move. Used by the partial-voxel model (`partial_model`) only.
 pub fn toy_horizon_maps_continuous(cfg: &E2eConfig) -> Option<(Vec<f64>, usize)> {
+    if let Some(c) = crate::geometry_cache::GeometryCache::get(cfg) {
+        return c.continuous.clone();
+    }
     match cfg.effective_geometry() {
         crate::toy_geometry::ToyGeometry::Planar => None,
         crate::toy_geometry::ToyGeometry::Layered => {
-            let (maps, nh) = crate::toy_geometry::layered_horizon_maps(cfg.seed, cfg.shape());
-            match crate::salt::salt_body_from_maps(cfg, &maps, nh) {
-                None => Some(crate::toy_geometry::layered_horizon_maps_continuous(cfg.seed, cfg.shape())),
+            let base = layered_base_maps(cfg);
+            let prod = toy_horizon_maps_from(cfg, &base);
+            Some(toy_horizon_maps_continuous_from(cfg, &base, &prod.0))
+        }
+    }
+}
+
+/// [`toy_horizon_maps_continuous`] of the layered geometry from its base
+/// maps and production maps.
+pub(crate) fn toy_horizon_maps_continuous_from(
+    cfg: &E2eConfig,
+    base: &BaseMaps,
+    prod: &[f64],
+) -> (Vec<f64>, usize) {
+    {
+        {
+            let (maps, nh) = (&base.0 .0, base.0 .1);
+            if cfg.salt_post_fault_drag() {
+                // The drag is applied later to the faulted labels; the
+                // legacy rounded maps stay whole samples everywhere.
+                if cfg.rock_physics.salt_legacy_pv_maps {
+                    return (maps.clone(), nh);
+                }
+                return base.1.clone();
+            }
+            match crate::salt::salt_body_from_maps(cfg, maps, nh) {
+                None => base.1.clone(),
                 Some(body) => {
                     let [ni, nj, _] = cfg.shape();
                     let smooth_all = cfg.rock_physics.salt_smooth_all_horizons;
                     if cfg.rock_physics.salt_legacy_pv_maps {
-                        let mut dragged = crate::salt::drag_horizon_maps(&maps, [ni, nj, nh], &body, smooth_all);
+                        let mut dragged =
+                            crate::salt::drag_horizon_maps(maps, [ni, nj, nh], &body, smooth_all);
                         crate::toy_geometry::min_cascade(&mut dragged, nh);
-                        return Some((dragged, nh));
+                        return (dragged, nh);
                     }
-                    let d = crate::salt::drag_offsets(&maps, [ni, nj, nh], &body, smooth_all);
-                    let (mut z, nh0) = crate::toy_geometry::layered_horizon_maps_continuous(cfg.seed, cfg.shape());
+                    let d = crate::salt::drag_offsets(maps, [ni, nj, nh], &body, smooth_all);
+                    let (mut z, nh0) = base.1.clone();
                     debug_assert_eq!(nh0, nh);
                     for (v, dv) in z.iter_mut().zip(&d) {
                         *v += *dv;
                     }
                     crate::toy_geometry::min_cascade(&mut z, nh);
-                    let (prod, _) = toy_horizon_maps(cfg);
-                    for (v, p) in z.iter_mut().zip(&prod) {
+                    for (v, p) in z.iter_mut().zip(prod) {
                         *v = crate::toy_geometry::clamp_to_round_cell(*v, *p);
                     }
                     // Order holds without a second cascade: each value sits
                     // in its own rounding cell and production is ordered.
-                    debug_assert!(z.chunks_exact(nh).all(|c| (2..nh).all(|h| c[h - 1] <= c[h])));
-                    Some((z, nh))
+                    debug_assert!(z
+                        .chunks_exact(nh)
+                        .all(|c| (2..nh).all(|h| c[h - 1] <= c[h])));
+                    (z, nh)
                 }
             }
         }
@@ -207,7 +453,29 @@ fn build_fault_model(cfg: &E2eConfig, maps: &[f64], nh: usize) -> Option<FaultMo
     } else {
         ReachMode::FitColumn
     };
-    Some(FaultModel::resolve_with_mode(shape, &params, &seabed, seed, mode))
+    let model = FaultModel::resolve_with_mode(shape, &params, &seabed, seed, mode);
+    let model = model.with_kinematics(fault_kinematics(cfg));
+    if cfg.faults.legacy_kinematics || cfg.faults.legacy_profile {
+        return Some(model);
+    }
+    // 7b: tip lines from their own sub-stream of the run seed.
+    Some(model.with_tips(cfg.seed, &TipParams::default()))
+}
+
+/// Fault kinematics of `cfg`: legacy vertical lookup under
+/// `--legacy-fault-kinematics`, else heave with the `--fault-min-dip` floor
+/// and the geometry's bin / depth step (spec-fault-kinematics 7a).
+pub fn fault_kinematics(cfg: &E2eConfig) -> FaultKinematics {
+    if cfg.faults.legacy_kinematics {
+        return FaultKinematics::Legacy;
+    }
+    let fold = &cfg.rock_physics.fold;
+    FaultKinematics::Heave(HeaveParams {
+        min_dip_deg: cfg.faults.min_dip_deg,
+        dz_m: fold.dz_m,
+        bin_m: fold.bin_m,
+        ..HeaveParams::default()
+    })
 }
 
 /// Resolved fault model for `cfg` (`None` when `cfg.faults.count == 0`).
@@ -217,6 +485,25 @@ fn build_fault_model(cfg: &E2eConfig, maps: &[f64], nh: usize) -> Option<FaultMo
 pub fn fault_model(cfg: &E2eConfig) -> Option<FaultModel> {
     if !cfg.faults.enabled() {
         return None;
+    }
+    if let Some(c) = crate::geometry_cache::GeometryCache::get(cfg) {
+        // One model per run, with a bounded gather cache (the last few
+        // tiles) shared by the labels, rock physics, time-mode labels and
+        // partial voxels.
+        let key = crate::geometry_cache::fault_key(cfg);
+        let (k, m) = c.faults.get_or_init(|| {
+            let m = build_fault_model(cfg, &c.maps.0, c.maps.1).map(|m| {
+                if m.has_heave() {
+                    m.with_gather_cache(fault_tile(cfg))
+                } else {
+                    m
+                }
+            });
+            (key.clone(), m)
+        });
+        if *k == key {
+            return m.clone();
+        }
     }
     let (maps, nh) = toy_horizon_maps(cfg);
     build_fault_model(cfg, &maps, nh)
@@ -239,7 +526,14 @@ pub fn fault_tile(cfg: &E2eConfig) -> [usize; 2] {
 /// Apply the optional fault model to generated labels in place (no-op when
 /// disabled, so fault-free output stays bit-identical).
 pub(crate) fn apply_faults_to_labels(cfg: &E2eConfig, maps: &[f64], nh: usize, labels: &mut [u8]) {
-    if let Some(model) = build_fault_model(cfg, maps, nh) {
+    let cached = crate::geometry_cache::GeometryCache::get(cfg)
+        .is_some_and(|c| c.maps.0 == maps && c.maps.1 == nh);
+    let model = if cached {
+        fault_model(cfg)
+    } else {
+        build_fault_model(cfg, maps, nh)
+    };
+    if let Some(model) = model {
         let _ = model.apply_to_labels(labels, fault_tile(cfg));
     }
 }
@@ -273,6 +567,68 @@ pub fn generate_fault_labels(cfg: &E2eConfig) -> Option<Vec<u8>> {
         }
     });
     Some(mask)
+}
+
+/// `unconformity_labels` volume for `cfg` in depth (`None` unless an
+/// unconformity was applied): the voxel of each applied unconformity's
+/// production-map boundary in every column, valued by its number, carried
+/// through the fault displacement like the layer labels and cleared in salt
+/// (spec §6.2). Evaluated tile by tile; a pure function of the column.
+pub fn generate_unconformity_labels(cfg: &E2eConfig) -> Option<Vec<u8>> {
+    let recs = unconformity_records(cfg);
+    crate::unconformity::applied(&recs).next()?;
+    let [ni, nj, nk] = cfg.shape();
+    let (maps, nh) = toy_horizon_maps(cfg);
+    let salt = crate::salt::salt_body(cfg);
+    let mut out = vec![0u8; ni * nj * nk];
+    let mut put = |t: &[u8], i0: usize, i1: usize, j0: usize, j1: usize| {
+        let tj = j1 - j0;
+        for i in i0..i1 {
+            let src = ((i - i0) * tj) * nk;
+            let dst = (i * nj + j0) * nk;
+            out[dst..dst + tj * nk].copy_from_slice(&t[src..src + tj * nk]);
+        }
+    };
+    match fault_model(cfg) {
+        Some(model) => model.for_each_tile(fault_tile(cfg), |t| {
+            let lab = crate::unconformity::label_tile(
+                &recs,
+                &maps,
+                nh,
+                [ni, nj, nk],
+                t.i0,
+                t.i1,
+                t.j0,
+                t.j1,
+                Some(t),
+                salt.as_ref(),
+            );
+            put(&lab, t.i0, t.i1, t.j0, t.j1);
+        }),
+        None => {
+            let [ci, cj] = fault_tile(cfg);
+            for i0 in (0..ni).step_by(ci.max(1)) {
+                let i1 = (i0 + ci.max(1)).min(ni);
+                for j0 in (0..nj).step_by(cj.max(1)) {
+                    let j1 = (j0 + cj.max(1)).min(nj);
+                    let lab = crate::unconformity::label_tile(
+                        &recs,
+                        &maps,
+                        nh,
+                        [ni, nj, nk],
+                        i0,
+                        i1,
+                        j0,
+                        j1,
+                        None,
+                        salt.as_ref(),
+                    );
+                    put(&lab, i0, i1, j0, j1);
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Copy one MDIO chunk `[k0, k1)` of a fault tile's mask into `out`.

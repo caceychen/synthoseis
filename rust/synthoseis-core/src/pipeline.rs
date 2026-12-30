@@ -75,6 +75,9 @@ pub struct E2eConfig {
     /// `rock_physics.legacy_toy_depth` (no physical Vp). See
     /// `docs/depth-to-time.md`.
     pub time: TimeConfig,
+    /// Horizon maps and salt body built once per run
+    /// ([`E2eConfig::with_geometry_cache`]); empty by default.
+    pub maps_cache: crate::geometry_cache::GeometryCache,
 }
 
 /// Post-convolution filters applied to each fused angle-stack tile.
@@ -257,6 +260,20 @@ pub struct FaultConfig {
     /// reproducing master f3720fb2 bit for bit. Default `false`: it writes
     /// them like every other MDIO path (see `crate::pipeline_overlap_faults`).
     pub overlap_legacy_no_fault_labels: bool,
+    /// Legacy switch: vertical-only fault displacement (master ce905d9e,
+    /// bit for bit). Default `false`: the hanging wall slides down-dip and
+    /// moves sideways by the heave (spec-fault-kinematics 7a). CLI
+    /// `--legacy-fault-kinematics`.
+    pub legacy_kinematics: bool,
+    /// Physical dip floor of the heave in degrees (15–60, default 30).
+    /// CLI `--fault-min-dip`.
+    pub min_dip_deg: f64,
+    /// Legacy switch of 7b: keep the Gaussian lateral throw (with heave,
+    /// bit-identical to the 7a output). Default `false`: the throw tapers
+    /// to zero on an elliptical tip line sized by displacement–length
+    /// scaling (spec-fault-kinematics 7b). CLI `--legacy-fault-profile`.
+    /// Ignored under `legacy_kinematics`, which turns 7b off too.
+    pub legacy_profile: bool,
 }
 
 impl Default for FaultConfig {
@@ -267,6 +284,9 @@ impl Default for FaultConfig {
             throw_max: 29.0,
             legacy_reach: false,
             overlap_legacy_no_fault_labels: false,
+            legacy_kinematics: false,
+            min_dip_deg: synthoseis_geo::faults::DEFAULT_MIN_DIP_DEG,
+            legacy_profile: false,
         }
     }
 }
@@ -276,6 +296,17 @@ impl FaultConfig {
     pub fn with_count(count: usize) -> Self {
         Self {
             count,
+            ..Self::default()
+        }
+    }
+
+    /// `count` faults with the pre-heave vertical-throw kinematics
+    /// (`--legacy-fault-kinematics`), under which outputs pinned before the
+    /// fault-heave change stay bit-identical.
+    pub fn legacy_with_count(count: usize) -> Self {
+        Self {
+            count,
+            legacy_kinematics: true,
             ..Self::default()
         }
     }
@@ -328,6 +359,22 @@ pub struct TimeConfig {
     /// reflect sideways). Stacks only; labels never change. No effect on the
     /// legacy axis. See `docs/filters-port.md` ("Edges").
     pub legacy_filter_edges: bool,
+    /// NMO stretch (roadmap item 8a, spec "attenuation and NMO stretch"
+    /// §1.4): each angle stack is convolved with the wavelet stretched by
+    /// `S = 1 / cos θ`, i.e. the Ricker of peak `40·cos θ` Hz (or, when the
+    /// bandpass replaces the Ricker, the bandpass with corners `× cos θ`
+    /// and gain `S`). Default `true` (O1). CLI `--legacy-propagation` sets
+    /// it `false` and restores master bit for bit.
+    pub nmo_stretch: bool,
+    /// Stretch limit `s_max` (fraction, 0.1–1.0, default 0.5; Yilmaz 2001
+    /// §3.1). An angle with `S − 1 > s_max`, i.e. `θ > arccos(1/(1+s_max))`,
+    /// is a config error (48.19° at the default).
+    pub stretch_max: f64,
+    /// `true` when `--nmo-stretch` was given explicitly (CLI bookkeeping):
+    /// on the legacy depth-as-time axis an explicit request is a config
+    /// error, while the default is silently inactive there.
+    #[doc(hidden)]
+    pub nmo_stretch_explicit: bool,
     /// Test hook: replace the bottom pad `Pb` of the physical edge rule
     /// (default `h + IirFilter::edge_pad()`), e.g. the long-pad reference of
     /// the truth gate (filter-edge spec §7.3). Not a CLI option.
@@ -345,9 +392,15 @@ impl Default for TimeConfig {
             constant_twt_vp: None,
             legacy_filter_edges: false,
             edge_pad_override: None,
+            nmo_stretch: true,
+            stretch_max: STRETCH_MAX_DEFAULT,
+            nmo_stretch_explicit: false,
         }
     }
 }
+
+/// Default stretch limit `s_max` (50 %, Yilmaz 2001 §3.1).
+pub const STRETCH_MAX_DEFAULT: f64 = 0.5;
 
 /// Lowest P velocity of a sediment cell (m/s): the shale trend at z = 0
 /// (`RPMExample.shale_vp(0)`). Drives the depth-staircase warning (spec
@@ -397,7 +450,9 @@ impl TimeConfig {
         // The floor is 16 samples, or nt₀ when the default axis itself is
         // shorter (tiny cubes, e.g. the 8³ CLI default), so the default
         // never fails; an explicit `--twt-samples` below both is rejected.
-        let floor = 16.min(synthoseis_seismic::default_twt_samples(nz, dz, self.dt_ms)).max(2);
+        let floor = 16
+            .min(synthoseis_seismic::default_twt_samples(nz, dz, self.dt_ms))
+            .max(2);
         if nt < floor || nt > 8 * nz {
             return Err(format!(
                 "twt-samples {nt} outside {floor}..={} (8 x {nz} depth samples)",
@@ -441,7 +496,20 @@ impl Default for E2eConfig {
             rock_physics: RockPhysicsConfig::default(),
             geometry: ToyGeometry::default(),
             time: TimeConfig::default(),
+            maps_cache: Default::default(),
         }
+    }
+}
+
+impl E2eConfig {
+    /// This configuration with its horizon maps and salt body built once
+    /// (a cheap clone when they already are and still match).
+    pub fn with_geometry_cache(&self) -> E2eConfig {
+        let mut c = self.clone();
+        if crate::geometry_cache::GeometryCache::get(self).is_none() {
+            c.maps_cache = crate::geometry_cache::GeometryCache::build(self);
+        }
+        c
     }
 }
 
@@ -464,6 +532,11 @@ pub struct TimeAxis {
     /// [`TimeConfig::edge_pad_override`] (test hook).
     #[doc(hidden)]
     pub edge_pad_override: Option<usize>,
+    /// NMO stretch (item 8a) is active on this axis
+    /// ([`TimeConfig::nmo_stretch`]). `false` under `--legacy-propagation`.
+    pub nmo_stretch: bool,
+    /// Stretch limit `s_max` ([`TimeConfig::stretch_max`]).
+    pub stretch_max: f64,
 }
 
 impl E2eConfig {
@@ -520,10 +593,24 @@ impl E2eConfig {
         })
     }
 
+    /// Salt drag after faulting (spec-salt-fault-order option B): salt
+    /// present, heave faults enabled, neither `--legacy-salt-fault-order`
+    /// nor `--legacy-fault-kinematics`. The horizon maps are then the
+    /// undragged ones and [`crate::salt::drag_warp_labels`] stretches the
+    /// faulted layer labels per output column.
+    pub fn salt_post_fault_drag(&self) -> bool {
+        self.effective_salt()
+            && self.faults.enabled()
+            && !self.faults.legacy_kinematics
+            && !self.rock_physics.legacy_salt_fault_order
+    }
+
     /// Fault labels are masked by the salt body (`fault AND NOT salt`):
     /// salt present, faults enabled and no `--fault-labels-through-salt`.
     pub fn effective_fault_salt_mask(&self) -> bool {
-        self.effective_salt() && self.faults.enabled() && !self.rock_physics.fault_labels_through_salt
+        self.effective_salt()
+            && self.faults.enabled()
+            && !self.rock_physics.fault_labels_through_salt
     }
 
     pub fn tiny(seed: u64) -> Self {
@@ -550,12 +637,16 @@ impl E2eConfig {
     pub fn time_axis(&self) -> Option<TimeAxis> {
         self.time_enabled().then(|| TimeAxis {
             dt_ms: self.time.dt_ms,
-            nt: self.time.output_samples(self.samples, self.rock_physics.depth_step_m),
+            nt: self
+                .time
+                .output_samples(self.samples, self.rock_physics.depth_step_m),
             dz: self.rock_physics.depth_step_m,
             kernel: self.time.kernel,
             constant_twt_vp: self.time.constant_twt_vp,
             legacy_filter_edges: self.time.legacy_filter_edges,
             edge_pad_override: self.time.edge_pad_override,
+            nmo_stretch: self.time.nmo_stretch,
+            stretch_max: self.time.stretch_max,
         })
     }
 
@@ -568,7 +659,11 @@ impl E2eConfig {
     /// label cube written to MDIO. Equals [`E2eConfig::shape`] on the legacy
     /// axis.
     pub fn output_shape(&self) -> [usize; 3] {
-        [self.inline_count, self.crossline_count, self.output_samples()]
+        [
+            self.inline_count,
+            self.crossline_count,
+            self.output_samples(),
+        ]
     }
 
     /// Output sample interval (ms): `dt` in time mode, else 4 ms. Drives the
@@ -591,7 +686,58 @@ impl E2eConfig {
             self.time
                 .validate(self.samples, self.rock_physics.depth_step_m, &self.filters)?;
         }
+        self.validate_propagation(&[])?;
         Ok(())
+    }
+
+    /// Validate the NMO stretch settings (item 8a, spec §1.5, §2, §3.4) and
+    /// the angles `angles` of this run against the stretch limit. An empty
+    /// `angles` checks the settings only.
+    ///
+    /// On the legacy depth-as-time axis (`--legacy-depth-as-time`,
+    /// `--legacy-toy-depth`) the default stretch is inactive; an explicit
+    /// `--nmo-stretch` or `--stretch-max` there is a config error.
+    pub fn validate_propagation(&self, angles: &[f64]) -> Result<(), String> {
+        let t = &self.time;
+        if !(t.stretch_max.is_finite() && (0.1..=1.0).contains(&t.stretch_max)) {
+            return Err(format!(
+                "--stretch-max must be between 0.1 and 1.0 (got {})",
+                t.stretch_max
+            ));
+        }
+        if !self.time_enabled() {
+            if t.nmo_stretch_explicit {
+                return Err(
+                    "--nmo-stretch / --stretch-max require the time axis (not --legacy-depth-as-time / --legacy-toy-depth)"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if !t.nmo_stretch {
+            return Ok(());
+        }
+        for &a in angles {
+            if !a.is_finite() || a.abs() >= 90.0 {
+                return Err(format!("angle {a} deg is not a valid incidence angle"));
+            }
+            if synthoseis_seismic::stretch_exceeds_limit(a, t.stretch_max) {
+                return Err(format!(
+                    "angle {a} deg exceeds the NMO stretch limit: stretch {:.1}% > {:.1}% (--stretch-max {}); the limit angle is {:.2} deg. Lower the angle, raise --stretch-max, or use --legacy-propagation",
+                    100.0 * (synthoseis_seismic::nmo_stretch_factor(a.abs()) - 1.0),
+                    100.0 * t.stretch_max,
+                    t.stretch_max,
+                    synthoseis_seismic::stretch_angle_limit_deg(t.stretch_max)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `true` when NMO stretch (item 8a) is applied: time mode and
+    /// [`TimeConfig::nmo_stretch`].
+    pub fn nmo_stretch_active(&self) -> bool {
+        self.time_enabled() && self.time.nmo_stretch
     }
 
     /// The depth-staircase warning for this run (time mode only), see
@@ -599,9 +745,15 @@ impl E2eConfig {
     /// Legacy rock physics only: the physical model's minimum is only known
     /// after the run, see [`E2eConfig::time_warning_after_run`].
     pub fn time_warning(&self) -> Option<String> {
-        let legacy = matches!(self.rock_physics.rock_model(), synthoseis_rpm::RockModel::Legacy);
+        let legacy = matches!(
+            self.rock_physics.rock_model(),
+            synthoseis_rpm::RockModel::Legacy
+        );
         (legacy && self.time_enabled())
-            .then(|| self.time.staircase_warning(self.rock_physics.depth_step_m, VP_MIN_SEDIMENT))
+            .then(|| {
+                self.time
+                    .staircase_warning(self.rock_physics.depth_step_m, VP_MIN_SEDIMENT)
+            })
             .flatten()
     }
 
@@ -611,14 +763,19 @@ impl E2eConfig {
     /// evaluated here (multi-process parent), the [`E2eConfig::vp_min_sediment`]
     /// bound.
     pub fn time_warning_after_run(&self) -> Option<String> {
-        if matches!(self.rock_physics.rock_model(), synthoseis_rpm::RockModel::Legacy) || !self.time_enabled() {
+        if matches!(
+            self.rock_physics.rock_model(),
+            synthoseis_rpm::RockModel::Legacy
+        ) || !self.time_enabled()
+        {
             return None;
         }
         let v = synthoseis_rpm::observed_vp_min()
             .map(|v| v as f64)
             .unwrap_or_else(|| self.vp_min_sediment())
             .floor();
-        self.time.staircase_warning(self.rock_physics.depth_step_m, v)
+        self.time
+            .staircase_warning(self.rock_physics.depth_step_m, v)
     }
 
     /// Lowest sediment P velocity of this run's rock model (m/s), for the
@@ -631,7 +788,11 @@ impl E2eConfig {
             synthoseis_rpm::RockModel::Legacy => VP_MIN_SEDIMENT,
             synthoseis_rpm::RockModel::Physical(p) => {
                 let fluids: &[synthoseis_rpm::Fluid] = if self.rock_physics.fluids {
-                    &[synthoseis_rpm::Fluid::Brine, synthoseis_rpm::Fluid::Oil, synthoseis_rpm::Fluid::Gas]
+                    &[
+                        synthoseis_rpm::Fluid::Brine,
+                        synthoseis_rpm::Fluid::Oil,
+                        synthoseis_rpm::Fluid::Gas,
+                    ]
                 } else {
                     &[synthoseis_rpm::Fluid::Brine]
                 };
@@ -673,6 +834,12 @@ pub struct E2eReport {
 }
 
 /// Generate labels + angle stack for a tiny cube (deterministic for fixed seed).
+///
+/// Does not call [`synthoseis_rpm::reset_run_records`]: it adds to the
+/// process-wide per-run records (minimum Vp, NaN-guard count). Run entries
+/// (`run_e2e*`, [`crate::run_worker_partition`]) reset them first; a direct
+/// caller must call `synthoseis_rpm::reset_run_records()` itself before
+/// each run.
 pub fn generate_tiny_cube(cfg: &E2eConfig) -> E2eVolumes {
     let [ni, nj, nk] = cfg.shape();
     assert!(nk >= 2, "need at least 2 samples for reflectivity");
@@ -697,7 +864,9 @@ pub fn generate_tiny_cube(cfg: &E2eConfig) -> E2eVolumes {
     }
 
     // --- faults (optional; no-op when cfg.faults.count == 0) ---
+    let raw = crate::pipeline_stream::salt_drag_raw_intervals(cfg, &maps, nh, nk);
     crate::pipeline_stream::apply_faults_to_labels(cfg, &maps, nh, &mut labels);
+    crate::pipeline_stream::apply_salt_drag_warp(cfg, &maps, raw, &mut labels, None);
 
     if cfg.time_enabled() {
         return time_tiny_cube(cfg, &labels, [ni, nj, nk]);
@@ -708,11 +877,28 @@ pub fn generate_tiny_cube(cfg: &E2eConfig) -> E2eVolumes {
     let mut vs = vec![0.0f32; ni * nj * nk];
     let mut rho = vec![0.0f32; ni * nj * nk];
     let model = crate::rock_physics::elastic_model(cfg, &labels, [ni, nj, nk]);
-    model.tile_properties(&labels, [ni, nj, nk], 0, ni, 0, nj, &mut vp, &mut vs, &mut rho);
+    model.tile_properties(
+        &labels,
+        [ni, nj, nk],
+        0,
+        ni,
+        0,
+        nj,
+        &mut vp,
+        &mut vs,
+        &mut rho,
+    );
 
     // --- seismic: single mid-angle RFC + Ricker wavelet → angle stack ---
     let angles = [15.0_f64];
-    let rfc = compute_rfc_volumes_form(&vp, &vs, &rho, [ni, nj, nk], &angles, model.zoeppritz_form());
+    let rfc = compute_rfc_volumes_form(
+        &vp,
+        &vs,
+        &rho,
+        [ni, nj, nk],
+        &angles,
+        model.zoeppritz_form(),
+    );
     // rfc shape: (1, ni, nj, nk-1) — pad last sample with 0 to match nk.
     let mut angle_cube = vec![0.0f32; ni * nj * nk];
     let zm1 = nk - 1;
@@ -806,21 +992,33 @@ pub fn write_e2e_mdio(path: &Path, cfg: &E2eConfig, volumes: &E2eVolumes) -> Res
     crate::rock_physics::write_closure_attrs(&store, cfg)?;
     DeliverableWriter::write_volume(&store, &volumes.angle_stack).map_err(|e| e.to_string())?;
     DeliverableWriter::write_labels(&store, &volumes.labels).map_err(|e| e.to_string())?;
-    if let Some(mask) = crate::time_mode::generate_fault_labels_output(cfg) {
+    let [fault_mask, salt_mask, unconf_mask] = crate::time_mode::generate_output_masks(cfg);
+    if let Some(mask) = fault_mask {
         store
             .write_fault_labels_u8(&mask)
             .map_err(|e| e.to_string())?;
     }
-    if let Some(mask) = crate::time_mode::generate_salt_labels_output(cfg) {
-        store.write_salt_labels_u8(&mask).map_err(|e| e.to_string())?;
+    if let Some(mask) = salt_mask {
+        store
+            .write_salt_labels_u8(&mask)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(mask) = unconf_mask {
+        store
+            .write_unconformity_labels_u8(&mask)
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 /// Run the full e2e path: generate → (optional MDIO write) → second-pass parity.
 pub fn run_e2e(cfg: &E2eConfig) -> Result<E2eReport, String> {
+    synthoseis_rpm::reset_run_records();
+    let cached = cfg.with_geometry_cache();
+    let cfg = &cached;
     cfg.validate_time()?;
     crate::pipeline_stream::SeismicFilters::from_config(cfg)?;
+    cfg.validate_propagation(&[crate::pipeline_stream::DEFAULT_INCIDENCE_DEG])?;
     let volumes = generate_tiny_cube(cfg);
     let second = generate_tiny_cube(cfg);
     let parity = parity::compare_volumes(

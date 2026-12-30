@@ -28,8 +28,9 @@ use synthoseis_rpm::{
 use synthoseis_seismic::{subcell_column, SubLayer, SubcellColumn};
 
 use crate::partial_voxels::{
-    absorb_water_below, cell_model, column_parts, column_parts_faulted, source_intervals,
-    CellModel, ColumnGeometry, ColumnParts, PartKind, PartialVoxelStats, PvReflectivity, Unit,
+    absorb_water_below, cell_model, column_parts, column_parts_faulted, column_parts_faulted_cells,
+    source_intervals, CellModel, ColumnGeometry, ColumnParts, PartKind, PartialVoxelStats,
+    PvReflectivity, Unit,
 };
 use crate::pipeline::{E2eConfig, TimeAxis};
 use crate::rock_physics::{
@@ -54,6 +55,10 @@ pub struct PartialModel {
     pub hidden: Vec<LayerModel>,
     /// Shifts of the labelled layers followed by those of `hidden`.
     pub shifts: Vec<LayerShifts>,
+    /// Columns stretched by the post-fault salt drag
+    /// ([`E2eConfig::salt_post_fault_drag`]; empty otherwise): whole voxels
+    /// there, since the continuous maps do not follow the label warp.
+    pub drag_band: Vec<bool>,
 }
 
 impl PartialEq for PartialModel {
@@ -65,6 +70,7 @@ impl PartialEq for PartialModel {
             && self.interval_layer == o.interval_layer
             && self.hidden == o.hidden
             && self.shifts == o.shifts
+            && self.drag_band == o.drag_band
     }
 }
 
@@ -120,7 +126,17 @@ impl PartialModel {
             .copied()
             .chain(hidden.iter().map(|l: &LayerModel| l.shifts))
             .collect();
+        let drag_band = if cfg.salt_post_fault_drag() {
+            crate::pipeline_stream::salt_drag_offsets(cfg).map_or(Vec::new(), |d| {
+                d.chunks_exact(nh)
+                    .map(crate::salt::drag_column_active)
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
         Self {
+            drag_band,
             reflectivity,
             delta,
             salt_bounds,
@@ -149,6 +165,16 @@ impl PartialTile {
             .enumerate()
             .any(|(k, &v)| v != k as f32)
             .then_some(col)
+            .or_else(|| self.heave_column(i, j).then_some(col))
+    }
+
+    /// Whether any voxel of column `(i, j)` pulls from another column
+    /// (fault heave).
+    fn heave_column(&self, i: usize, j: usize) -> bool {
+        let Some(t) = self.fault.as_ref() else {
+            return false;
+        };
+        t.src_ij.is_some() && (0..t.nk).any(|k| t.source_ij(i, j, k) != (i as f64, j as f64))
     }
 }
 
@@ -159,6 +185,8 @@ pub struct PartialScratch {
     horizons: Vec<f64>,
     contacts: Vec<f32>,
     src: Vec<(f64, f64)>,
+    /// Per-cell source horizons under fault heave (`nk * nh`).
+    cell_horizons: Vec<f64>,
     brk: Vec<bool>,
     mix: Vec<(f64, Elastic32)>,
     seen: Vec<bool>,
@@ -220,7 +248,28 @@ impl RpmModel {
             depth,
             kinds,
             partial: ps,
+            ..
         } = scratch;
+        if pm.drag_band.get(c).copied().unwrap_or(false) {
+            // Whole voxels: one full-cell layer per cell.
+            ps.sub.clear();
+            ps.sub_off.clear();
+            ps.sub_off.push(0);
+            for k in 0..nk {
+                if matches!(kinds[k], VoxelKind::Layer { .. }) {
+                    ps.stats.sediment += 1;
+                }
+                ps.stats.cells += 1;
+                ps.sub.push(SubLayer {
+                    frac: 1.0,
+                    vp: vp[k],
+                    vs: vs[k],
+                    rho: rho[k],
+                });
+                ps.sub_off.push(ps.sub.len());
+            }
+            return;
+        }
         ps.horizons.clear();
         ps.horizons
             .extend((0..nh).map(|h| self.maps[c * nh + h] + pm.delta[c * nh + h] as f64));
@@ -249,8 +298,43 @@ impl RpmModel {
                         prev = cur;
                     }
                 }
-                source_intervals(lookup, &mut ps.brk, &mut ps.src);
-                column_parts_faulted(&geom, &ps.src, &mut ps.parts);
+                let heave = tile.fault.as_ref().filter(|t| t.src_ij.is_some());
+                if let Some(t) = heave {
+                    // Heave: source horizons per cell (bilinear in the
+                    // continuous maps at the cell's source column) and a
+                    // break wherever the rounded source column changes.
+                    ps.cell_horizons.clear();
+                    let mut prev = None;
+                    // Bit-exact source of the previous cell: runs of cells
+                    // with one source reuse its horizons (same values).
+                    let mut last = None;
+                    for k in 0..nk {
+                        let (x, y) = t.source_ij(i, j, k);
+                        let sc = self.nearest_column(x, y);
+                        if k > 0 && prev != Some(sc) {
+                            ps.brk[k] = true;
+                        }
+                        prev = Some(sc);
+                        let bits = (x.to_bits(), y.to_bits());
+                        if last == Some(bits) {
+                            let n = ps.cell_horizons.len();
+                            ps.cell_horizons.extend_from_within(n - nh..n);
+                        } else {
+                            self.continuous_maps_at(pm, x, y, &mut ps.cell_horizons);
+                            last = Some(bits);
+                        }
+                    }
+                    source_intervals(lookup, &mut ps.brk, &mut ps.src);
+                    column_parts_faulted_cells(
+                        &geom,
+                        Some(&ps.cell_horizons),
+                        &ps.src,
+                        &mut ps.parts,
+                    );
+                } else {
+                    source_intervals(lookup, &mut ps.brk, &mut ps.src);
+                    column_parts_faulted(&geom, &ps.src, &mut ps.parts);
+                }
             }
         }
         if tile.lookup(i, j).is_some() {
@@ -334,9 +418,11 @@ impl RpmModel {
         // sample. The last condition leaves out intervals that the cube
         // bottom truncates inside the last cell.
         let z = &ps.horizons;
-        ps.stats.hidden_intervals += (0..nh.saturating_sub(1))
+        let hidden = (0..nh.saturating_sub(1))
             .filter(|&h| ps.seen[h] && !ps.labelled[h] && z[h].round() == z[h + 1].round())
             .count() as u64;
+        ps.stats.hidden_intervals += hidden;
+        ps.stats.hidden_columns += u64::from(hidden > 0);
     }
 
     /// End-member properties of one part of cell k (spec §3.4): water and
@@ -377,6 +463,7 @@ impl RpmModel {
             layer: l,
             ng,
             fluid,
+            extra_m: self.exhumation_m(c, h),
         };
         let nk = kinds.len();
         let is_l = |kk: usize| matches!(kinds[kk], VoxelKind::Layer { layer, .. } if layer == l);
@@ -408,6 +495,8 @@ impl RpmModel {
             Some(kk) => props(depth, kk),
             None => {
                 let z = &self.maps[c * self.nh..(c + 1) * self.nh];
+                // `vk.extra_m` carries the exhumation term like every other
+                // voxel of interval h.
                 let tv = (z[h + 1] as f32 - z[0] as f32) * self.step;
                 props(&[tv], 0)
             }
@@ -525,4 +614,106 @@ pub fn write_partial_voxel_attrs(
             ("partial_voxel_reflectivity", serde_json::json!(r.as_str())),
         ])
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unconformity::exhumation_at;
+
+    /// A part of an interval that no neighbouring voxel carries (a hidden
+    /// interval of a pinched-out layer) is evaluated at its map depth and
+    /// gets the exhumation of its interval like every labelled voxel: the
+    /// properties are untouched where the exhumation is 0 and Vp rises
+    /// where it is not.
+    #[test]
+    fn hidden_interval_parts_get_the_exhumation_burial() {
+        let mut cfg = E2eConfig {
+            seed: 4,
+            inline_count: 32,
+            crossline_count: 28,
+            samples: 160,
+            ..E2eConfig::default()
+        };
+        cfg.rock_physics.salt = false;
+        let (labels, shape) = crate::generate_labels(&cfg);
+        let [ni, nj, nk] = shape;
+        let recs = crate::unconformity_records(&cfg);
+        assert!(recs.iter().any(|r| r.applied));
+        let ElasticModel::Rpm(on) = crate::rock_physics::elastic_model(&cfg, &labels, shape) else {
+            panic!("rpm")
+        };
+        let mut off_cfg = cfg.clone();
+        off_cfg.rock_physics.exhumation_burial = false;
+        let ElasticModel::Rpm(off) = crate::rock_physics::elastic_model(&off_cfg, &labels, shape)
+        else {
+            panic!("rpm")
+        };
+        let pm = on
+            .partial
+            .as_deref()
+            .expect("partial voxels are on by default");
+        let (mut sc, mut so) = (ColumnScratch::default(), ColumnScratch::default());
+        let z = || vec![0f32; nk];
+        let (mut r, mut p, mut s) = (z(), z(), z());
+        let (mut ro, mut po, mut so_) = (z(), z(), z());
+        let (mut raised, mut same, mut boundary, mut stepped) = (0usize, 0usize, 0usize, 0usize);
+        for i in 0..ni {
+            for j in 0..nj {
+                let c = i * nj + j;
+                let col = &labels[c * nk..(c + 1) * nk];
+                on.column(i, j, col, &mut sc, &mut r, &mut p, &mut s);
+                off.column(i, j, col, &mut so, &mut ro, &mut po, &mut so_);
+                let k = nk / 2;
+                for h in 0..on.nh - 1 {
+                    let l = pm.interval_layer[h];
+                    let near = (k - 1..=k + 1).any(
+                        |kk| matches!(sc.kinds[kk], VoxelKind::Layer { layer, .. } if layer == l),
+                    );
+                    if near {
+                        continue;
+                    }
+                    let kind = PartKind::Interval { h, hc: false };
+                    let a = on.part_properties(pm, kind, k, c, &sc.depth, &sc.kinds);
+                    let b = off.part_properties(pm, kind, k, c, &so.depth, &so.kinds);
+                    let e = exhumation_at(&recs, c, h);
+                    if e > 0.0 {
+                        assert!(a.vp >= b.vp, "col {c} h {h}: Vp fell with more burial");
+                        raised += usize::from(a.vp > b.vp);
+                        // The part takes the exhumation of its own interval
+                        // `h`, not of the one above: where `h` is the first
+                        // interval with erosion (or the exhumation steps
+                        // up at `h`) the part is raised, whatever `h - 1`
+                        // carries.
+                        let above = if h == 0 {
+                            0.0
+                        } else {
+                            exhumation_at(&recs, c, h - 1)
+                        };
+                        if above == 0.0 {
+                            boundary += 1;
+                            assert!(
+                                a.vp > b.vp,
+                                "col {c} h {h}: first eroded interval not raised"
+                            );
+                        }
+                        if above != e {
+                            stepped += 1;
+                        }
+                    } else {
+                        assert_eq!((a.vp, a.vs, a.rho), (b.vp, b.vs, b.rho), "col {c} h {h}");
+                        same += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            raised > 100 && same > 100,
+            "raised {raised}, unchanged {same}"
+        );
+        assert!(
+            boundary > 10 && stepped >= boundary,
+            "boundary parts {boundary}, stepped {stepped}"
+        );
+    }
 }

@@ -11,6 +11,9 @@ pub fn run_e2e_strip_stitched(
     cfg: &E2eConfig,
     workers: usize,
 ) -> Result<(E2eReport, WorkingSetStats), String> {
+    synthoseis_rpm::reset_run_records();
+    let cached = cfg.with_geometry_cache();
+    let cfg = &cached;
     let workers = workers.max(1);
     if workers <= 1 {
         return if cfg.store_path.is_some() {
@@ -26,6 +29,7 @@ pub fn run_e2e_strip_stitched(
         .ok_or_else(|| "run_e2e_strip_stitched requires store_path when workers > 1".to_string())?;
 
     SeismicFilters::from_config(cfg)?;
+    cfg.validate_propagation(&[crate::pipeline_stream::DEFAULT_INCIDENCE_DEG])?;
     let (labels, shape) = generate_labels(cfg);
     let filters = SeismicFilters::resolve(cfg, &labels, shape)?;
     let filters_ref = filters.as_ref();
@@ -69,6 +73,9 @@ pub fn run_e2e_strip_stitched(
     let trends = elastic_model(cfg, &labels, shape);
     if trends.salt().is_some() {
         store.ensure_salt_labels_array().map_err(|e| e.to_string())?;
+    }
+    if trends.has_unconformity() {
+        store.ensure_unconformity_labels_array().map_err(|e| e.to_string())?;
     }
     let wavelet = cfg.ricker();
 
