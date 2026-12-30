@@ -138,6 +138,12 @@ Notes:
   factor for the whole gather (mean per-angle standard deviation 100), so amplitude versus angle is
   preserved. Size: angles × inlines × crosslines × samples × 4 bytes before compression.
 - Enabling gathers draws no extra random numbers: all other outputs of a seeded run are unchanged.
+- Each stack's noise mixes two noise fields with weights cos²θ / sin²θ of its angle, so nearby
+  angles get similar noise. Runs made before 30 Dec 2026 used the angle in degrees in these
+  functions (a bug from the original code). Set `legacy_noise_angle_weights: true` to reproduce
+  them; only the noisy seismic volumes differ.
+- The dashboard's geometry preview is a small cube drawn with the run's seed. It shows what the
+  settings produce, but the full-size run is a different realization in detail.
 
 ### User parameters
 
@@ -183,6 +189,7 @@ An example user-parameter json format file is provided in the config folder, and
 | model_qc_volumes           | Save QC volumes to disk                                                                                                                                                                                 |
 | multiprocess_bp            | Use multiprocessing to speed up the bandpass operations                                                                                                                                                 |
 | angle_gathers              | Opt-in pre-stack angle gathers: `{"enabled": true, "angle_min": 5, "angle_max": 45, "angle_step": 2}` (degrees, 0–60, at most 61 angles)                                                                 |
+| legacy_noise_angle_weights | `true` reproduces stack noise from runs made before the degree/radian fix (default `false`)                                                                                                             |
 
 ### Rock properties
 

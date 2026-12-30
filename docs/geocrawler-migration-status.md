@@ -104,9 +104,18 @@ Found during the live check:
 
 ## Known issues
 
-- Angle-stack noise mixing passes incident angles in degrees to a function
-  expecting radians (`Seismic.add_weighted_noise`). Fixing it changes every
-  default stack, so it is not fixed; the pre-stack gathers use radians.
+- Fixed (30 Dec 2026): angle-stack noise mixing passed incident angles in
+  degrees to the radian `math.cos`/`sin` (`Seismic.add_weighted_noise`, since
+  the 2023 initial commit). Stacks and gathers now use
+  `Seismic.hilterman_noise_weights` (radians, = the Rust default);
+  `legacy_noise_angle_weights: true` reproduces earlier runs byte for byte.
+  See [session-2026-12-30-handoff.md](session-2026-12-30-handoff.md).
+- Still open: the noise level is measured below
+  `wb_plus_15samples = wb / (digi + 15) * digi`, which despite its name is not
+  15 samples below the seabed; the Rust port measured it at about 0.84 x the
+  seabed sample for digi = 4, so partly in the water column
+  ([filters-port.md](filters-port.md)). Rust fixed this (`legacy_seabed`
+  opt-out); Python was not changed.
 - Rust golden `zoeppritz_fix::legacy_zoeppritz_reproduces_master_33a3a93`
   fails (also on the base; `rust/Cargo.lock` not committed).
 

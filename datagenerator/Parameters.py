@@ -767,6 +767,15 @@ class Parameters:
             raise ValueError(
                 f"zoeppritz_form must be one of {ZOEPPRITZ_FORMS}, got {self.zoeppritz_form!r}"
             )
+        # Noise of each angle stack mixes two noise fields with cos^2 / sin^2 of the
+        # angle in radians. True reproduces runs made before the fix, which used the
+        # angle in degrees (same as the Rust legacy_angle_weights option).
+        self.legacy_noise_angle_weights = d.get("legacy_noise_angle_weights", False)
+        if not isinstance(self.legacy_noise_angle_weights, bool):
+            raise ValueError(
+                "legacy_noise_angle_weights must be true or false, "
+                f"got {self.legacy_noise_angle_weights!r}"
+            )
         # Opt-in (default off): pre-stack angle gathers written to
         # seismic/angle_gather_<stamp>.zarr. Draws no random numbers.
         from datagenerator.angle_gathers import parse_angle_gathers

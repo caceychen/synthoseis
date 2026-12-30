@@ -661,6 +661,11 @@ export default function DesignPanel({ onNavigate }: { onNavigate?: (hash: string
                   options={[{ value: "exact", label: "exact (Aki & Richards)" }, { value: "legacy", label: "legacy (reproduces earlier runs)" }]}
                 />
               </FormGroup>
+              <Switch
+                label="Legacy noise angle weights (reproduces runs made before the radians fix)"
+                checked={!!config.legacy_noise_angle_weights}
+                onChange={(e) => update("legacy_noise_angle_weights", (e.target as HTMLInputElement).checked)}
+              />
               <Switch label="Parallel bandpass" checked={config.multiprocess_bp} onChange={(e) => update("multiprocess_bp", (e.target as HTMLInputElement).checked)} />
               <Switch label="Keep working arrays in memory" checked={config.model_store_in_memory} onChange={(e) => update("model_store_in_memory", (e.target as HTMLInputElement).checked)} />
               <Switch label="Delete intermediate files" checked={config.cleanup_intermediates} onChange={(e) => update("cleanup_intermediates", (e.target as HTMLInputElement).checked)} />

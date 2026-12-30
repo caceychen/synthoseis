@@ -295,7 +295,7 @@ class SeismicVolume(Geomodel):
 
         For every gather angle: Zoeppritz PP reflectivity of the same elastic
         model as the angle stacks, plus noise built from the stacks' two noise
-        fields and noise level (weighted cos^2 / sin^2 of the angle in radians),
+        fields, noise level and angle weights (``hilterman_noise_weights``),
         then the stacks' Butterworth bandpass and lateral filter. Angles are
         processed one at a time so memory stays at about one angle volume.
         Amplitudes are scaled by one factor for the whole gather (mean
@@ -305,8 +305,6 @@ class SeismicVolume(Geomodel):
         settings = getattr(self.cfg, "angle_gathers", None) or {}
         if not settings.get("enabled"):
             return None
-        from math import cos, radians, sin
-
         from datagenerator.output_writer import create_angle_gather_store, finalize_store
 
         angles = settings["angles"]
@@ -338,8 +336,8 @@ class SeismicVolume(Geomodel):
         for n, angle in enumerate(angles):
             out = np.zeros((1, *self.rfc_raw.shape[1:]), dtype=np.float32)
             _numba_compute_rfc(vp, vs, rho, (angle,), out, exact=exact)
-            theta = radians(angle)
-            noise = noise_0 * cos(theta) ** 2 + noise_45 * sin(theta) ** 2
+            w_near, w_far = hilterman_noise_weights(angle, legacy=getattr(self.cfg, "legacy_noise_angle_weights", False))
+            noise = noise_0 * w_near + noise_45 * w_far
             out[0] += (noise * (self.noise_data_std / noise.std()) / self.noise_std_ratio).astype(np.float32)
             out = self.apply_bandlimits(out)
             if self.cfg.lateral_filter_size > 1:
@@ -616,7 +614,6 @@ class SeismicVolume(Geomodel):
         :return: Sum of rfc_volumes and 3D noise model, weighted by angle
         """
 
-        from math import sin, cos
         from datagenerator.util import mute_above_seafloor
         from datagenerator.util import infill_surface
 
@@ -663,10 +660,10 @@ class SeismicVolume(Geomodel):
         self.noise_0deg[:] = noise_0deg
         self.noise_45deg[:] = noise_45deg
 
+        legacy = getattr(self.cfg, "legacy_noise_angle_weights", False)
         for x, ang in enumerate(self.angles):
-            weighted_noise = noise_0deg * (cos(ang) ** 2) + noise_45deg * (
-                sin(ang) ** 2
-            )
+            w_near, w_far = hilterman_noise_weights(ang, legacy=legacy)
+            weighted_noise = noise_0deg * w_near + noise_45deg * w_far
             noise_std = weighted_noise.std()
             noise3d_cubes[x, ...] = weighted_noise * (data_std / noise_std) / std_ratio
             if self.cfg.verbose:
@@ -1862,6 +1859,20 @@ class RFC:
             return np.radians(self.theta)
         else:
             return np.radians(self.theta).astype(complex)
+
+
+def hilterman_noise_weights(angle_deg, legacy=False):
+    """Near / far noise weights ``(cos^2(theta), sin^2(theta))`` for an incidence angle in degrees.
+
+    Each stack's noise is ``noise_0deg * near + noise_45deg * far``, so stacks at
+    nearby angles get correlated noise. ``legacy=True`` reproduces the original
+    code, which passed the angle in degrees to the radian ``math.cos``/``sin``
+    (e.g. cos^2(15 rad) = 0.58 instead of cos^2(15 deg) = 0.93), making the noise of
+    nearby stacks almost unrelated. Same as the Rust ``hilterman_noise_weights`` /
+    ``legacy_degree_noise_weights``.
+    """
+    theta = float(angle_deg) if legacy else np.deg2rad(float(angle_deg))
+    return float(np.cos(theta) ** 2), float(np.sin(theta) ** 2)
 
 
 def derive_butterworth_bandpass(lowcut, highcut, digitisation, order=4):

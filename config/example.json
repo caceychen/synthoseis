@@ -44,6 +44,7 @@
   "seed_global_numpy_rng": false,
   "ava_labels": false,
   "zoeppritz_form": "exact",
+  "legacy_noise_angle_weights": false,
   "angle_gathers": {
     "enabled": false,
     "angle_min": 5,

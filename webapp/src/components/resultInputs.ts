@@ -64,7 +64,7 @@ export const RESULTS: Record<ResultId, ResultDefinition> = {
     outputs: ["seismic/seismicCubes_RFC_<angle>_degrees*.zarr", "seismic/seismicCubes_cumsum_<angle>_degrees*.zarr"],
     inputs: [
       "incident_angles", "bandwidth_low", "bandwidth_high", "bandwidth_ord", "signal_to_noise_ratio_db",
-      "zoeppritz_form",
+      "zoeppritz_form", "legacy_noise_angle_weights",
     ],
     realised: [
       /^bandpass_bandlimit_(low|high)$/, /^sn_db$/, /^lateral_filter_size$/, /^(near|mid|far)factor$/,
@@ -75,7 +75,10 @@ export const RESULTS: Record<ResultId, ResultDefinition> = {
     id: "gathers",
     title: "Pre-stack angle gathers",
     outputs: ["seismic/angle_gather_<stamp>.zarr"],
-    inputs: ["angle_gathers", "bandwidth_low", "bandwidth_high", "bandwidth_ord", "signal_to_noise_ratio_db", "zoeppritz_form"],
+    inputs: [
+      "angle_gathers", "bandwidth_low", "bandwidth_high", "bandwidth_ord", "signal_to_noise_ratio_db", "zoeppritz_form",
+      "legacy_noise_angle_weights",
+    ],
     realised: [/^angle_gather_angles$/, /^bandpass_bandlimit_(low|high)$/, /^sn_db$/, /^lateral_filter_size$/],
     builtFrom: ["rock"],
   },
@@ -123,6 +126,7 @@ export const DEFAULT_CONFIG: SimulationConfig = {
   cleanup_intermediates: true,
   zoeppritz_form: "exact",
   angle_gathers: { enabled: false, angle_min: 5, angle_max: 45, angle_step: 2 },
+  legacy_noise_angle_weights: false,
 };
 
 /** Value at a dotted path (`"sand_layer_fraction.max"`, `"bandwidth_low.0"`). */

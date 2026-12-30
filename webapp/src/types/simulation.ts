@@ -62,6 +62,8 @@ export interface SimulationConfig {
   cleanup_intermediates: boolean;
   zoeppritz_form?: "legacy" | "exact";
   angle_gathers?: AngleGatherSettings;
+  /** true reproduces stack noise from before the degree/radian fix */
+  legacy_noise_angle_weights?: boolean;
 }
 
 export interface RunRecord {

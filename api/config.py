@@ -91,6 +91,8 @@ class SimulationConfig(BaseModel):
     #: depth by datagenerator.Parameters. Omitted from the run config when unset.
     zoeppritz_form: Literal["legacy", "exact"] = "exact"
     angle_gathers: AngleGathers | None = None
+    #: True reproduces stack noise from before the degree/radian fix.
+    legacy_noise_angle_weights: bool = False
     ava_control: dict | None = None
     physical_rpm: dict | None = None
 
