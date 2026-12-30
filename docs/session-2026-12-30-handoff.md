@@ -85,6 +85,23 @@ in Python changes the noise level of every run, so it was left for your
 decision; it is listed in
 [geocrawler-migration-status.md](geocrawler-migration-status.md#known-issues).
 
+## 3b. Disk space: use /scratch, not /tmp
+
+`/tmp` is on the root disk (71 GB, was 91 % full); `/scratch` has about 650 GB.
+About 5.8 GB of leftovers were removed from `/tmp`: model scratch stores
+(`temp_folder__*`) of failed or test runs, and old pytest folders.
+
+Cause: when `work_folder` does not exist, the pipeline silently used a
+hard-coded `/tmp`. It now uses the system temp folder, which follows `TMPDIR`.
+To keep everything on scratch, add to `~/.bashrc`:
+
+```bash
+export TMPDIR=/scratch/$USER/tmp   # created: /scratch/usccki/tmp
+```
+
+and point `work_folder` (dashboard: the output folder) at `/scratch/...` for
+large runs. Tests: `pytest --basetemp=/scratch/$USER/tmp/pytest`.
+
 ## 4. Tests
 
 | Suite | Result |

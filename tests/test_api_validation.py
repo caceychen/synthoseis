@@ -151,10 +151,25 @@ def test_warnings_for_known_fault_count_failure_modes(dash_client):
     assert "max_number_faults" not in ok["warnings"]
 
 
-def test_missing_work_folder_warns_about_silent_tmp_fallback(dash_client):
+def test_missing_work_folder_warns_about_silent_tmp_fallback(dash_client, tmp_path, monkeypatch):
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # what TMPDIR=<tmp_path> gives
     out = _validate(dash_client, work_folder="/definitely/not/a/dir")
     assert out["valid"] is True
-    assert "/tmp" in out["warnings"]["work_folder"]
+    assert str(tmp_path) in out["warnings"]["work_folder"]
+
+
+def test_missing_work_folder_falls_back_to_tmpdir(tmp_path, monkeypatch):
+    import tempfile
+
+    from datagenerator.Parameters import Parameters
+    from tests.test_reproducibility import _base_config
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    p = Parameters(_base_config(tmp_path, work_folder=str(tmp_path / "missing")), test_mode=50)
+    p._read_user_params()
+    assert p.work_folder == str(tmp_path)
 
 
 def test_ranges_endpoint_describes_fields(dash_client):

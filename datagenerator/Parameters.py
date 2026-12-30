@@ -2,6 +2,7 @@ from collections import defaultdict
 import datetime
 import json
 import os
+import tempfile
 import pathlib
 import glob
 import shutil
@@ -686,7 +687,8 @@ class Parameters:
         self.project_folder = os.path.expanduser(d["project_folder"])
         wfolder = os.path.expanduser(d["work_folder"])
         if not os.path.exists(wfolder):
-            wfolder = "/tmp"  # In case work_folder does not exist, use /tmp
+            # Missing work_folder: use the system temp folder (honours TMPDIR, e.g. a scratch disk).
+            wfolder = tempfile.gettempdir()
         self.work_folder = wfolder
         # read parameters into Parameter class attributes
         self.cube_shape = tuple(d["cube_shape"])

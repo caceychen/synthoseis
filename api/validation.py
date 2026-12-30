@@ -25,6 +25,7 @@ offending value (``"max_number_faults"``, ``"sand_layer_fraction.max"``,
 from __future__ import annotations
 
 import os
+import tempfile
 from typing import Any
 
 from pydantic import ValidationError
@@ -313,7 +314,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
     if isinstance(wf, str) and "work_folder" not in errors and wf and not same_as_project:
         if not os.path.exists(os.path.expanduser(wf)):
             warnings["work_folder"] = (
-                "work_folder does not exist; the pipeline will silently use /tmp instead."
+                f"work_folder does not exist; the pipeline will silently use {tempfile.gettempdir()} instead (set TMPDIR to change it)."
             )
 
     return {"valid": not errors, "errors": errors, "warnings": warnings}
