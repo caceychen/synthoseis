@@ -30,7 +30,7 @@ fn angle_hash(v: &[f32]) -> u64 {
 }
 
 fn cfg(seed: u64, shape: [usize; 3], chunks: [usize; 3], faults: usize) -> E2eConfig {
-    E2eConfig {
+    E2eConfig { maps_cache: Default::default(),
         time: synthoseis_core::TimeConfig::legacy(),
         geometry: synthoseis_core::ToyGeometry::Planar,
         seed,
@@ -39,7 +39,7 @@ fn cfg(seed: u64, shape: [usize; 3], chunks: [usize; 3], faults: usize) -> E2eCo
         samples: shape[2],
         store_path: None,
         chunk_shape: Some(chunks),
-        faults: FaultConfig::with_count(faults),
+        faults: FaultConfig::legacy_with_count(faults),
         filters: FilterConfig::default(),
         rock_physics: Default::default(),
     }
@@ -56,6 +56,7 @@ fn filtered(chunks: [usize; 3], filters: FilterConfig) -> E2eConfig {
 /// which every pre-rock-physics golden hash stays pinned.
 fn legacy(c: E2eConfig) -> E2eConfig {
     E2eConfig {
+        time: synthoseis_core::TimeConfig { nmo_stretch: false, ..c.time.clone() },
         rock_physics: RockPhysicsConfig::legacy_toy(),
         ..c
     }

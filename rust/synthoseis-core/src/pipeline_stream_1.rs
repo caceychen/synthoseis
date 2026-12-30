@@ -48,12 +48,26 @@ pub const DEFAULT_INCIDENCE_DEG: f64 = 15.0;
 ///
 /// Bit-identical to [`crate::pipeline::generate_tiny_cube`] for the same seed
 /// at [`DEFAULT_INCIDENCE_DEG`].
+///
+/// Does not call [`synthoseis_rpm::reset_run_records`]: it adds to the
+/// process-wide per-run records (minimum Vp, NaN-guard count). Run entries
+/// (`run_e2e*`, [`crate::run_worker_partition`]) reset them first; a direct
+/// caller must call `synthoseis_rpm::reset_run_records()` itself before
+/// each run.
 pub fn generate_chunked(cfg: &E2eConfig) -> (E2eVolumes, WorkingSetStats) {
     generate_chunked_at_angle(cfg, DEFAULT_INCIDENCE_DEG)
 }
 
 /// Like [`generate_chunked`], but with an explicit Zoeppritz incidence angle.
+///
+/// Does not call [`synthoseis_rpm::reset_run_records`]: it adds to the
+/// process-wide per-run records (minimum Vp, NaN-guard count). Run entries
+/// (`run_e2e*`, [`crate::run_worker_partition`]) reset them first; a direct
+/// caller must call `synthoseis_rpm::reset_run_records()` itself before
+/// each run.
 pub fn generate_chunked_at_angle(cfg: &E2eConfig, angle_deg: f64) -> (E2eVolumes, WorkingSetStats) {
+    let cached = cfg.with_geometry_cache();
+    let cfg = &cached;
     let (labels, shape) = generate_labels(cfg);
     generate_angle_stack_from_labels(cfg, &labels, shape, angle_deg)
 }
@@ -64,12 +78,21 @@ pub fn generate_chunked_at_angle(cfg: &E2eConfig, angle_deg: f64) -> (E2eVolumes
 /// enabled; see [`fuse_tile_filtered`]. `labels` are the depth labels
 /// ([`generate_labels`]); the returned volumes are in the output domain
 /// (`(ni, nj, nt)` angle stack and time-domain labels in time mode).
+///
+/// Does not call [`synthoseis_rpm::reset_run_records`]: it adds to the
+/// process-wide per-run records (minimum Vp, NaN-guard count). Run entries
+/// (`run_e2e*`, [`crate::run_worker_partition`]) reset them first; a direct
+/// caller must call `synthoseis_rpm::reset_run_records()` itself before
+/// each run.
 pub fn generate_angle_stack_from_labels(
     cfg: &E2eConfig,
     labels: &[u8],
     shape: [usize; 3],
     angle_deg: f64,
 ) -> (E2eVolumes, WorkingSetStats) {
+    if let Err(e) = cfg.validate_propagation(&[angle_deg]) {
+        panic!("{e}");
+    }
     let oshape = cfg.output_shape();
     let [ni, nj, nk] = oshape;
     let chunk = resolve_chunk_shape(cfg);
@@ -159,13 +182,19 @@ pub fn write_e2e_mdio_chunked(
     store
         .write_labels_u8(&volumes.labels)
         .map_err(|e| e.to_string())?;
-    if let Some(mask) = crate::time_mode::generate_fault_labels_output(cfg) {
+    let [fault_mask, salt_mask, unconf_mask] = crate::time_mode::generate_output_masks(cfg);
+    if let Some(mask) = fault_mask {
         store
             .write_fault_labels_u8(&mask)
             .map_err(|e| e.to_string())?;
     }
-    if let Some(mask) = crate::time_mode::generate_salt_labels_output(cfg) {
+    if let Some(mask) = salt_mask {
         store.write_salt_labels_u8(&mask).map_err(|e| e.to_string())?;
+    }
+    if let Some(mask) = unconf_mask {
+        store
+            .write_unconformity_labels_u8(&mask)
+            .map_err(|e| e.to_string())?;
     }
     Ok(chunks)
 }

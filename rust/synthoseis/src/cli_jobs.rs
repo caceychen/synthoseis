@@ -46,7 +46,7 @@ pub fn maybe_run_worker(
         eprintln!("parse partition plan: {e}");
         std::process::exit(1);
     });
-    let cfg = synthoseis_core::pipeline::E2eConfig {
+    let cfg = synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
         time: time.clone(),
         faults: Default::default(),
         filters: Default::default(),
@@ -57,7 +57,7 @@ pub fn maybe_run_worker(
         store_path: Some(store_path.clone()),
         chunk_shape: chunk_shape.or_else(|| {
             Some(synthoseis_core::pipeline_stream::resolve_chunk_shape(
-                &synthoseis_core::pipeline::E2eConfig {
+                &synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
                     time: time.clone(),
                     faults: Default::default(),
                     filters: Default::default(),
@@ -112,7 +112,7 @@ pub fn maybe_write_partition_plan(
     let plan = if chunked || chunk_i.is_some() {
         let ci = chunk_shape.map(|c| c[0]).unwrap_or_else(|| {
             synthoseis_core::pipeline_stream::resolve_chunk_shape(
-                &synthoseis_core::pipeline::E2eConfig {
+                &synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
                     time: time.clone(),
                     faults: Default::default(),
                     filters: Default::default(),
@@ -174,6 +174,8 @@ pub fn worker_args(
     {
         a.push("--legacy-whole-voxels".into());
     }
+    a.extend(crate::cli_fold::fold_args(rock, geometry));
+    a.extend(crate::cli_unconformity::unconformity_args(rock, geometry));
     a.push("--toy-geometry".into());
     a.push(geometry.as_str().into());
     a
@@ -241,6 +243,9 @@ pub fn rock_physics_args(rock: &synthoseis_core::RockPhysicsConfig) -> Vec<Strin
     if rock.fault_labels_through_salt {
         a.push("--fault-labels-through-salt".into());
     }
+    if rock.legacy_salt_fault_order {
+        a.push("--legacy-salt-fault-order".into());
+    }
     a.extend(crate::cli_rock::rock_model_args(rock));
     // Partial voxels: the CLI always sets an explicit reflectivity.
     if rock.partial_voxels.enabled() {
@@ -279,6 +284,17 @@ pub fn time_args(time: &synthoseis_core::TimeConfig) -> Vec<String> {
     if time.legacy_filter_edges {
         a.push("--legacy-filter-edges".into());
     }
+    if !time.nmo_stretch {
+        a.push("--legacy-propagation".into());
+    } else {
+        if time.nmo_stretch_explicit {
+            a.push("--nmo-stretch".into());
+        }
+        if time.stretch_max != synthoseis_core::pipeline::STRETCH_MAX_DEFAULT {
+            a.push("--stretch-max".into());
+            a.push(format!("{:?}", time.stretch_max));
+        }
+    }
     a
 }
 
@@ -315,7 +331,7 @@ pub fn maybe_run_multiprocess(
     });
     let resolved = chunk_shape.or_else(|| {
         Some(synthoseis_core::pipeline_stream::resolve_chunk_shape(
-            &synthoseis_core::pipeline::E2eConfig {
+            &synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
                 time: time.clone(),
                 faults: Default::default(),
                 filters: Default::default(),
@@ -330,7 +346,7 @@ pub fn maybe_run_multiprocess(
             },
         ))
     });
-    let cfg = synthoseis_core::pipeline::E2eConfig {
+    let cfg = synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
         time: time.clone(),
         faults: Default::default(),
         filters: Default::default(),
@@ -432,4 +448,31 @@ pub fn maybe_run_multiprocess(
         );
     }
     true
+}
+
+/// Apply the NMO stretch options (item 8a) to the parsed time config.
+pub fn apply_propagation(
+    time: &mut synthoseis_core::TimeConfig,
+    nmo_stretch: bool,
+    stretch_max: Option<f64>,
+    legacy_propagation: bool,
+) -> Result<(), String> {
+    time.nmo_stretch = !legacy_propagation;
+    time.nmo_stretch_explicit = nmo_stretch || stretch_max.is_some();
+    if let Some(m) = stretch_max {
+        time.stretch_max = m;
+    }
+    if !time.enabled && time.nmo_stretch_explicit {
+        return Err(
+            "--nmo-stretch / --stretch-max require the time axis (not --legacy-depth-as-time / --legacy-toy-depth)"
+                .into(),
+        );
+    }
+    if !(time.stretch_max.is_finite() && (0.1..=1.0).contains(&time.stretch_max)) {
+        return Err(format!(
+            "--stretch-max must be between 0.1 and 1.0 (got {})",
+            time.stretch_max
+        ));
+    }
+    Ok(())
 }

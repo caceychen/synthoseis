@@ -61,6 +61,10 @@ fn legacy_closures<'a>(args: &[&'a str]) -> Vec<&'a str> {
     if !has("--legacy-toy-depth") && !has("--legacy-rock-physics") {
         v.push("--legacy-rock-physics");
     }
+    // ... and the analytic folds (folds spec §7): layered geometry only.
+    if !salt_free_geometry && !has("--legacy-fold-geometry") {
+        v.push("--legacy-fold-geometry");
+    }
     v
 }
 
@@ -68,7 +72,7 @@ fn legacy_closures<'a>(args: &[&'a str]) -> Vec<&'a str> {
 fn run_time(args: &[&str], store: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_synthoseis"))
         .args(["run", "--e2e", "--chunked"])
-        .args(whole_voxels(args))
+        .args(legacy_propagation(&legacy_kinematics(&whole_voxels(args))))
         .arg("--store")
         .arg(store)
         .output()
@@ -972,7 +976,7 @@ fn salt_smooth_all_horizons_reproduces_ccce5cc9_demo() {
                 "--salt-smooth-all-horizons",
                 "--salt-legacy-vs",
                 "--legacy-filter-edges",
-                "--legacy-rock-physics",
+                "--legacy-rock-physics", "--legacy-fold-geometry",
             ],
         ),
         &smooth,
@@ -1013,7 +1017,7 @@ fn salt_legacy_vs_reproduces_f15b87ac_demo() {
             &[
                 "--salt-legacy-vs",
                 "--legacy-filter-edges",
-                "--legacy-rock-physics",
+                "--legacy-rock-physics", "--legacy-fold-geometry",
             ],
         ),
         &legacy,
@@ -1037,4 +1041,33 @@ fn salt_legacy_vs_reproduces_f15b87ac_demo() {
     assert!(String::from_utf8_lossy(&out.stdout)
         .contains("salt properties: rho 2.17, Vp 4500, Vs 2600"));
     assert_ne!(store_hash(&neu), store_hash(&legacy));
+}
+
+/// Every pin of this file predates fault heave (fault-kinematics spec 7a):
+/// faulted runs add `--legacy-fault-kinematics` unless they pick the
+/// kinematics themselves.
+fn legacy_kinematics<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut v = args.to_vec();
+    let faulted = args.windows(2).any(|w| w[0] == "--faults" && w[1] != "0");
+    let picks = args
+        .iter()
+        .any(|a| *a == "--legacy-fault-kinematics" || *a == "--fault-min-dip");
+    if faulted && !picks {
+        v.push("--legacy-fault-kinematics");
+    }
+    v
+}
+
+/// NMO stretch (roadmap item 8a) is on by default; the goldens in this file
+/// predate it, so every run adds `--legacy-propagation` (master c4daca54 bit
+/// for bit) unless it picks a propagation option itself.
+fn legacy_propagation<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut v = args.to_vec();
+    if !args
+        .iter()
+        .any(|a| matches!(*a, "--legacy-propagation" | "--nmo-stretch" | "--stretch-max"))
+    {
+        v.push("--legacy-propagation");
+    }
+    v
 }

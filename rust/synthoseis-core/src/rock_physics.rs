@@ -251,6 +251,15 @@ pub struct RockPhysicsConfig {
     /// salt and have no seismic expression inside it. CLI
     /// `--fault-labels-through-salt`. See `docs/salt-bodies.md`.
     pub fault_labels_through_salt: bool,
+    /// Legacy switch: drag the horizons against salt before faulting
+    /// (master 481805cc). By default, with salt and heave faults
+    /// ([`crate::pipeline::E2eConfig::salt_post_fault_drag`]), the layer
+    /// labels are built from the undragged maps, faulted, and then
+    /// stretched per output column by the drag offsets (spec-salt-fault-order
+    /// option B), so faults never expose strata lifted inside the salt.
+    /// CLI `--legacy-salt-fault-order` (implied by
+    /// `--legacy-fault-kinematics`).
+    pub legacy_salt_fault_order: bool,
     /// Partial voxels (spec-partial-voxels; **on by default** since PR B2):
     /// exact vertical volume fractions with Backus mixing (cell mode) or
     /// sub-cell reflectivity (time mode). Opt out with
@@ -265,6 +274,23 @@ pub struct RockPhysicsConfig {
     pub legacy_rock_physics: bool,
     /// Parameters of the physical model (ignored when legacy).
     pub phys: PhysParams,
+    /// Legacy switch: no analytic folds (master 7e80f2af layered geometry,
+    /// byte for byte). CLI `--legacy-fold-geometry`. See [`crate::folds`].
+    pub legacy_fold_geometry: bool,
+    /// Analytic folds of the layered geometry (ignored when legacy).
+    pub fold: crate::folds::FoldConfig,
+    /// Legacy switch: no unconformities (the #56 layered geometry, byte for
+    /// byte). CLI `--legacy-unconformity`. Implied by `legacy_fold_geometry`
+    /// and `legacy_toy_depth`. See [`crate::unconformity`].
+    pub legacy_unconformity: bool,
+    /// Angular unconformities of the layered geometry (ignored when legacy
+    /// or `count == 0`).
+    pub unconformity: crate::unconformity::UnconformityConfig,
+    /// Add the eroded thickness to the burial of the layers below each
+    /// unconformity (default on; CLI `--no-exhumation-burial`).
+    pub exhumation_burial: bool,
+    /// Shale seal at the unconformity (CLI `--unconformity-shale`).
+    pub unconformity_shale: crate::lithology::UnconformityShale,
 }
 
 impl Default for RockPhysicsConfig {
@@ -293,9 +319,16 @@ impl Default for RockPhysicsConfig {
             salt_legacy_vs: false,
             salt_legacy_pv_maps: false,
             fault_labels_through_salt: false,
+            legacy_salt_fault_order: false,
             partial_voxels: crate::partial_voxels::PartialVoxelConfig::default(),
             legacy_rock_physics: false,
             phys: PhysParams::default(),
+            legacy_fold_geometry: false,
+            fold: crate::folds::FoldConfig::default(),
+            legacy_unconformity: false,
+            unconformity: crate::unconformity::UnconformityConfig::default(),
+            exhumation_burial: true,
+            unconformity_shale: crate::lithology::UnconformityShale::default(),
         }
     }
 }
@@ -331,7 +364,34 @@ impl RockPhysicsConfig {
         }
     }
 
+    /// Fold configuration of the layered geometry: `None` with
+    /// `--legacy-fold-geometry` or `--legacy-toy-depth`.
+    pub fn fold_config(&self) -> Option<&crate::folds::FoldConfig> {
+        if self.legacy_fold_geometry || self.legacy_toy_depth {
+            None
+        } else {
+            Some(&self.fold)
+        }
+    }
+
+    /// Unconformity configuration of the layered geometry: `None` with
+    /// `--legacy-unconformity`, `--legacy-fold-geometry`,
+    /// `--legacy-toy-depth` or `--unconformities 0`.
+    pub fn unconformity_config(&self) -> Option<&crate::unconformity::UnconformityConfig> {
+        if self.legacy_unconformity || self.legacy_fold_geometry || self.legacy_toy_depth || self.unconformity.count == 0 {
+            None
+        } else {
+            Some(&self.unconformity)
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(f) = self.fold_config() {
+            f.validate()?;
+        }
+        if self.unconformity_config().is_some() {
+            self.unconformity.validate()?;
+        }
         if !self.legacy_rock_physics {
             self.phys.validate()?;
         }
@@ -541,6 +601,32 @@ pub fn layer_depth_trace(
     step: f32,
     depth: &mut [f32],
 ) -> usize {
+    layer_depth_trace_with(
+        col,
+        maps_col[0],
+        maps_col.len(),
+        |h, _| maps_col[h],
+        intervals,
+        step,
+        depth,
+    )
+}
+
+/// [`layer_depth_trace`] with the unfaulted base of each run read through
+/// `zb(h, k_last)` (horizon `h` at the source column of the run's last
+/// sample `k_last`; fault heave, spec-fault-kinematics §7). `z0` is the
+/// output column's seabed (the seabed is never faulted), `nh` the number of
+/// horizons. Identical to [`layer_depth_trace`] when `zb` reads the
+/// column's own maps.
+pub fn layer_depth_trace_with(
+    col: &[u8],
+    z0: f64,
+    nh: usize,
+    zb_at: impl Fn(usize, usize) -> f64,
+    intervals: &[usize],
+    step: f32,
+    depth: &mut [f32],
+) -> usize {
     let nk = col.len();
     assert_eq!(depth.len(), nk);
     let seabed = col.iter().position(|&v| v != 255).unwrap_or(nk);
@@ -548,7 +634,6 @@ pub fn layer_depth_trace(
     if seabed == nk {
         return seabed;
     }
-    let z0 = maps_col[0];
     let dk0 = seabed as i64 - (z0.ceil() as i64).clamp(0, nk as i64);
     let mut k = seabed;
     while k < nk {
@@ -559,8 +644,8 @@ pub fn layer_depth_trace(
         }
         let h = intervals.get(lab as usize).copied();
         match h {
-            Some(h) if lab != 255 && h + 1 < maps_col.len() => {
-                let zb = maps_col[h + 1];
+            Some(h) if lab != 255 && h + 1 < nh => {
+                let zb = zb_at(h + 1, e - 1);
                 let expect = (zb.floor() as i64).clamp(0, nk as i64);
                 let dk = e as i64 - expect;
                 let mut tv = zb as f32 - z0 as f32;
@@ -859,6 +944,33 @@ pub struct RpmModel {
     pub partial: Option<Box<crate::partial_model::PartialModel>>,
     /// Legacy trends or the physical chain ([`RockPhysicsConfig::rock_model`]).
     pub rock: RockModel,
+    /// Unconformities of the geometry (labels); empty without any.
+    pub unconformities: std::sync::Arc<Vec<crate::unconformity::UnconformityRecord>>,
+    /// Unconformities whose eroded thickness is added to the burial of the
+    /// layers below (empty with `--no-exhumation-burial`).
+    pub exhumation: std::sync::Arc<Vec<crate::unconformity::UnconformityRecord>>,
+    /// Fault model with heave (`None` without faults or under
+    /// `--legacy-fault-kinematics`): voxels read the maps, net-to-gross and
+    /// exhumation of their source column (spec-fault-kinematics §7).
+    pub heave: Option<HeaveColumns>,
+}
+
+/// Shared fault model used to find each voxel's source column under heave.
+#[derive(Debug, Clone)]
+pub struct HeaveColumns(pub std::sync::Arc<synthoseis_geo::faults::FaultModel>);
+
+impl PartialEq for HeaveColumns {
+    fn eq(&self, o: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+impl HeaveColumns {
+    /// Continuous source `(i, j)` of every sample of column `(i, j)`.
+    pub fn column_sources(&self, i: usize, j: usize, nk: usize, out: &mut Vec<(f64, f64)>) {
+        debug_assert_eq!(nk, self.0.shape()[2]);
+        self.0.column_sources(i, j, out);
+    }
 }
 
 /// Elastic properties used by every fuse path.
@@ -880,13 +992,7 @@ pub fn elastic_model(cfg: &E2eConfig, labels: &[u8], shape: [usize; 3]) -> Elast
     }
     let (maps, nh) = crate::pipeline_stream::toy_horizon_maps(cfg);
     let rp = &cfg.rock_physics;
-    let sand = crate::lithology::interval_sand(
-        cfg.effective_lithology(),
-        cfg.seed,
-        nh,
-        rp.sand_layer_fraction,
-        rp.sand_layer_thickness,
-    );
+    let sand = crate::pipeline_stream::sealed_interval_sand(cfg, nh);
     let rp = RockPhysicsConfig {
         closures_per_layer: cfg.effective_closures_per_layer(),
         ..rp.clone()
@@ -894,6 +1000,16 @@ pub fn elastic_model(cfg: &E2eConfig, labels: &[u8], shape: [usize; 3]) -> Elast
     let salt = crate::salt::salt_body(cfg);
     let mut model = RpmModel::build_with_salt(cfg.seed, &rp, &maps, nh, labels, shape, &sand, salt);
     model.time = cfg.time_axis();
+    if rp.unconformity_config().is_some() {
+        let recs = crate::pipeline_stream::unconformity_records(cfg);
+        if rp.exhumation_burial {
+            model.exhumation = recs.clone();
+        }
+        model.unconformities = recs;
+    }
+    model.heave = crate::pipeline_stream::fault_model(cfg)
+        .filter(|m| m.has_heave())
+        .map(|m| HeaveColumns(std::sync::Arc::new(m)));
     if let Some(r) = cfg.effective_partial_voxels() {
         model.partial = Some(Box::new(crate::partial_model::PartialModel::build(cfg, &model, &rp, &sand, r)));
     }
@@ -943,13 +1059,7 @@ pub fn closure_census(cfg: &E2eConfig, labels: &[u8], shape: [usize; 3]) -> Opti
     }
     let [ni, nj, nk] = shape;
     let (maps, nh) = crate::pipeline_stream::toy_horizon_maps(cfg);
-    let sand = crate::lithology::interval_sand(
-        cfg.effective_lithology(),
-        cfg.seed,
-        nh,
-        rp.sand_layer_fraction,
-        rp.sand_layer_thickness,
-    );
+    let sand = crate::pipeline_stream::sealed_interval_sand(cfg, nh);
     let salt = crate::salt::salt_body(cfg);
     let intervals = label_intervals(&maps, ni, nj, nh, nk);
     let max_column = rp.max_column_m / rp.depth_step_m;
@@ -1131,6 +1241,23 @@ impl RpmModel {
             time: None,
             partial: None,
             rock: rp.rock_model(),
+            unconformities: Default::default(),
+            exhumation: Default::default(),
+            heave: None,
+        }
+    }
+
+    /// Extra burial (metres) of interval `h` in column `c` from the
+    /// exhumation of the unconformities at or above it (spec §3.6; 0 without
+    /// any). Added to the shifted depth lookup of each voxel of the interval,
+    /// not to the depth trace, so the velocity step stays on the label
+    /// interface whatever the legacy layer and property shifts are.
+    #[inline]
+    pub fn exhumation_m(&self, c: usize, h: usize) -> f32 {
+        if self.exhumation.is_empty() {
+            0.0
+        } else {
+            crate::unconformity::exhumation_at(&self.exhumation, c, h) * self.step
         }
     }
 
@@ -1145,6 +1272,117 @@ impl RpmModel {
         let nj = self.shape[1];
         let c = i * nj + j;
         layer_depth_trace(col, &self.maps[c * self.nh..(c + 1) * self.nh], &self.intervals, self.step, depth)
+    }
+
+    /// [`Self::depth_trace`] reading each run's base at its source column
+    /// `src[k]` (bilinear in the maps; fault heave).
+    pub fn depth_trace_src(
+        &self,
+        i: usize,
+        j: usize,
+        col: &[u8],
+        src: &[(f64, f64)],
+        depth: &mut [f32],
+    ) -> usize {
+        let c = i * self.shape[1] + j;
+        let zb = |h: usize, k: usize| self.map_at(src[k].0, src[k].1, h);
+        layer_depth_trace_with(
+            col,
+            self.maps[c * self.nh],
+            self.nh,
+            zb,
+            &self.intervals,
+            self.step,
+            depth,
+        )
+    }
+
+    /// Horizon `h` (samples) at a continuous column `(x, y)`: bilinear in
+    /// the maps, exact at integer positions.
+    pub fn map_at(&self, x: f64, y: f64, h: usize) -> f64 {
+        let [ni, nj, _] = self.shape;
+        let ax = |v: f64, n: usize| {
+            let v = v.clamp(0.0, (n.max(1) - 1) as f64);
+            let a = v.floor() as usize;
+            (a, (a + 1).min(n - 1), v - a as f64)
+        };
+        let (i0, i1, wi) = ax(x, ni);
+        let (j0, j1, wj) = ax(y, nj);
+        let at = |i: usize, j: usize| self.maps[(i * nj + j) * self.nh + h];
+        let lerp = |a: f64, b: f64, w: f64| if w == 0.0 { a } else { a + w * (b - a) };
+        lerp(
+            lerp(at(i0, j0), at(i0, j1), wj),
+            lerp(at(i1, j0), at(i1, j1), wj),
+            wi,
+        )
+    }
+
+    /// All `nh` continuous horizons at `(x, y)`, appended to `out`; equal
+    /// to [`RpmModel::continuous_map_at`] per horizon (axis weights shared).
+    pub fn continuous_maps_at(
+        &self,
+        pm: &crate::partial_model::PartialModel,
+        x: f64,
+        y: f64,
+        out: &mut Vec<f64>,
+    ) {
+        let [ni, nj, _] = self.shape;
+        let nh = self.nh;
+        let ax = |v: f64, n: usize| {
+            let v = v.clamp(0.0, (n.max(1) - 1) as f64);
+            let a = v.floor() as usize;
+            (a, (a + 1).min(n - 1), v - a as f64)
+        };
+        let (i0, i1, wi) = ax(x, ni);
+        let (j0, j1, wj) = ax(y, nj);
+        let lerp = |a: f64, b: f64, w: f64| if w == 0.0 { a } else { a + w * (b - a) };
+        let base = |i: usize, j: usize| (i * nj + j) * nh;
+        let (o00, o01, o10, o11) = (base(i0, j0), base(i0, j1), base(i1, j0), base(i1, j1));
+        let at = |o: usize| self.maps[o] + pm.delta[o] as f64;
+        out.extend((0..nh).map(|h| {
+            lerp(
+                lerp(at(o00 + h), at(o01 + h), wj),
+                lerp(at(o10 + h), at(o11 + h), wj),
+                wi,
+            )
+        }));
+    }
+
+    /// Continuous (partial-voxel) horizon `h` at `(x, y)`: bilinear in
+    /// `maps + delta`, exact at integer positions.
+    pub fn continuous_map_at(
+        &self,
+        pm: &crate::partial_model::PartialModel,
+        x: f64,
+        y: f64,
+        h: usize,
+    ) -> f64 {
+        let [ni, nj, _] = self.shape;
+        let ax = |v: f64, n: usize| {
+            let v = v.clamp(0.0, (n.max(1) - 1) as f64);
+            let a = v.floor() as usize;
+            (a, (a + 1).min(n - 1), v - a as f64)
+        };
+        let (i0, i1, wi) = ax(x, ni);
+        let (j0, j1, wj) = ax(y, nj);
+        let at = |i: usize, j: usize| {
+            let o = (i * nj + j) * self.nh + h;
+            self.maps[o] + pm.delta[o] as f64
+        };
+        let lerp = |a: f64, b: f64, w: f64| if w == 0.0 { a } else { a + w * (b - a) };
+        lerp(
+            lerp(at(i0, j0), at(i0, j1), wj),
+            lerp(at(i1, j0), at(i1, j1), wj),
+            wi,
+        )
+    }
+
+    /// Nearest column index of a continuous source `(x, y)`.
+    #[inline]
+    pub fn nearest_column(&self, x: f64, y: f64) -> usize {
+        let [ni, nj, _] = self.shape;
+        let r = |v: f64, n: usize| (v + 0.5).floor().clamp(0.0, (n.max(1) - 1) as f64) as usize;
+        r(x, ni) * nj + r(y, nj)
     }
 
     /// Elastic properties of column `(i, j)` from its labels `col`.
@@ -1165,9 +1403,23 @@ impl RpmModel {
         let c = i * nj + j;
         scratch.depth.resize(nk, 0.0);
         scratch.kinds.clear();
-        let seabed = self.depth_trace(i, j, col, &mut scratch.depth);
+        let seabed = match &self.heave {
+            Some(hv) => {
+                hv.column_sources(i, j, nk, &mut scratch.src_ij);
+                let src = std::mem::take(&mut scratch.src_ij);
+                let s = self.depth_trace_src(i, j, col, &src, &mut scratch.depth);
+                scratch.src_ij = src;
+                s
+            }
+            None => self.depth_trace(i, j, col, &mut scratch.depth),
+        };
         let salt = self.salt.as_ref().filter(|s| s.runs[c].1 > s.runs[c].0);
         for (k, &lab) in col.iter().enumerate() {
+            // Source column of the voxel (its own without heave).
+            let cs = match &self.heave {
+                Some(_) => self.nearest_column(scratch.src_ij[k].0, scratch.src_ij[k].1),
+                None => c,
+            };
             let kind = if salt.is_some_and(|s| s.contains(c, k)) {
                 VoxelKind::Salt
             } else if k < seabed {
@@ -1178,7 +1430,7 @@ impl RpmModel {
                         Some(f) if (k as f32) < f.contact[c] => f.fluid[c],
                         _ => Fluid::Brine,
                     };
-                    (l.ng[c], fluid)
+                    (l.ng[cs], fluid)
                 } else {
                     (0.0, Fluid::Brine)
                 };
@@ -1186,6 +1438,7 @@ impl RpmModel {
                     layer: lab as usize,
                     ng,
                     fluid,
+                    extra_m: self.exhumation_m(cs, l.interval),
                 }
             } else {
                 VoxelKind::Unfilled
@@ -1223,12 +1476,37 @@ impl RpmModel {
 #[derive(Debug, Default, Clone)]
 pub struct ColumnScratch {
     pub depth: Vec<f32>,
+    /// Source `(i, j)` per sample under fault heave (empty otherwise).
+    pub src_ij: Vec<(f64, f64)>,
     pub kinds: Vec<VoxelKind>,
     /// Partial-voxel scratch ([`RpmModel::column_partial`]).
     pub partial: crate::partial_model::PartialScratch,
 }
 
 impl ElasticModel {
+    /// Unconformity records of the model's geometry (empty without any, and
+    /// for the master toy model).
+    pub fn unconformities(&self) -> &[crate::unconformity::UnconformityRecord] {
+        match self {
+            ElasticModel::Rpm(m) => &m.unconformities,
+            ElasticModel::LegacyToy(_) => &[],
+        }
+    }
+
+    /// Whether an unconformity was applied (`unconformity_labels` exist).
+    pub fn has_unconformity(&self) -> bool {
+        crate::unconformity::applied(self.unconformities()).next().is_some()
+    }
+
+    /// Unfaulted production horizon maps `(ni*nj, nh)` of the model (`None`
+    /// for the master toy model).
+    pub fn horizon_maps(&self) -> Option<(&[f64], usize)> {
+        match self {
+            ElasticModel::Rpm(m) => Some((&m.maps, m.nh)),
+            ElasticModel::LegacyToy(_) => None,
+        }
+    }
+
     /// Salt body of the model (`None` without salt).
     pub fn salt(&self) -> Option<&crate::salt::SaltBody> {
         match self {

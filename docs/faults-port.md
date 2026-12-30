@@ -241,8 +241,111 @@ step. Its depth-axis stores are byte-identical to those written by a master
 f3720fb2 or d51ab237 build, except the creation timestamp. In time mode the
 switch has no effect, and the store equals d51ab237 either way.
 
+## Fault heave (default; spec-fault-kinematics 7a)
+
+Faults now slip down the dip of the drawn surface instead of straight down.
+For a throw `d` (samples) at a surface voxel with voxel-space dip tangent
+`tan δ_v`, the hanging wall also moves sideways by the heave
+`d / max(tan δ_v, tan δ_min,v)` bins, down-dip, where
+`tan δ_min,v = tan δ_min · bin / dz` is the dip floor (`--fault-min-dip`,
+default 30°, allowed 15-60). Because the hanging wall moves away from the
+footwall, a horizon map shows a gap (heave gap) along each fault.
+
+- Each output voxel gathers its source position through the faults from
+  youngest to oldest (`FaultModel::gather`), so crossing faults compose and
+  older fault labels move with younger hanging walls.
+- Layer labels, partial-voxel fractions, rock physics (net-to-gross,
+  exhumation, unconformity marks) are read at the continuous source position
+  (maps bilinear; per-column draws at the nearest source column).
+- Fault labels are a closed-form band `|f − 1| / |∇f| ≤ 1` voxel around the
+  surface (`LABEL_BAND_VOXELS`).
+- Tiles carry a lateral halo `ceil(Σ t_max / tan δ_min,v) + 2` (19 for one
+  fault at the defaults; the throws of all faults are summed because a
+  gather path can cross several hanging walls), so the output does not
+  depend on `--chunk-i/--chunk-j`. Labels and volumes are faulted in place
+  strip by strip from a window of the unfaulted rows `[i0 − H, i1 + H)`
+  (a full-`nj` strip of `tile_i + 2H` rows);
+  every source read is asserted to lie in the tile plus halo, and the cube
+  is never copied whole.
+- The fault model lives in the geometry cache with a bounded gather cache
+  of the last `GATHER_CACHE_TILES` (4) tiles, filled by the tile consumers
+  (labels, time-mode labels, partial voxels); rock physics
+  (`column_sources`) reads a cached tile or gathers the column. Memory is
+  fixed by the tile size, not the cube (max RSS at `--chunk-i/j 32`,
+  ×256, 4 faults: master 134 / 491 MB at 128² / 256², heave 173 / 541 MB;
+  it was 243 / 901 MB with a whole-cube cache). Test:
+  `kinematics_tests.rs::gather_cache_memory_is_bounded_by_the_tile`.
+- Salt is stationary: the body is emplaced after faulting (fault ∧ salt = 0
+  in every output). Since roadmap 7d the salt drag is applied after the
+  fault gather (per-column warp of the faulted labels), so no sediment voxel
+  takes the salt-dragged layers hidden under the body: exposure is 0 on
+  seeds 1–20 at 128×128×256, 4 faults (master: 414,581 voxels, mean 0.52% of
+  non-salt; seed 1 1.30%). `--legacy-salt-fault-order` restores master
+  481805cc. Tests: `fault_heave.rs::salt_is_stationary_under_heave`,
+  `salt_fault_order.rs` (exposure, stair index, stretch, drag knots, far
+  field, Jaccard, output masks).
+- Faults remain single-worker `--e2e --chunked` only.
+
+`--legacy-fault-kinematics` restores the vertical-only lookup of master
+ce905d9e byte for byte. `--fault-min-dip` with the legacy switch, either flag
+without `--faults`, or a dip outside 15-60 exits with status 2.
+
+Evidence (seeds 1, 7, 13, 128x128x256, `--faults 4`):
+`cargo run --release -p synthoseis-core --example heave_evidence` and
+`examples/plot_heave_evidence.py` (see the example header). Heave at peak
+throw over seeds 1-20 (`heave_at_peak_throw`, spec §2/§6.4) is
+p5/50/95/max 1.2/4.9/11.3/14.5 bins after the 30° floor; checked by
+`fault_heave.rs::heave_at_peak_throw_matches_the_spec` (`--ignored`).
+
+## Fault tips and D–L scaling (default; spec-fault-kinematics 7b)
+
+Every fault (when heave is on) gets an elliptical tip line centred on its plane
+centre `c`, measured in the physical tangent basis (strike `s`, dip-direction `t`):
+
+    r² = (s/R_s)² + (t/R_t)²,  R_s = L/2,  R_t = R_s/A (A = 2)
+    taper(r) = cos²(πr/2) for r < 1, else 0
+    throw(i,j,k) = taper · T_profile[k]          (replaces the 7a Gaussian lateral factor)
+    L = (D_max/γ)^(1/n), n = 1,  D_max = T·dz / sin δ_c,  γ ~ logU(0.01, 0.1)
+
+γ is drawn from `FaultRng::new(seed ^ 0xFA17_0000_0000_0002).fork(n+1)`, a stream
+separate from the fault-parameter draws, so existing draws are unchanged (this is tested).
+The same factor gates fault labels: a voxel is labelled only where taper·profile > 1 sample.
+
+Flags: `--legacy-fault-profile` restores the 7a Gaussian throw exactly (96/96 parity vs
+#59 head 1ffac5d1). `--legacy-fault-kinematics` turns everything off (96/96 parity vs master).
+`--legacy-fault-profile` without `--faults` exits with code 2. Passing it together with
+`--legacy-fault-kinematics` is accepted: legacy kinematics already implies the legacy profile, so
+the CLI prints a note and the output is byte-identical to `--legacy-fault-kinematics` alone.
+
+Ambiguities and the defaults picked:
+- δ_c is floored at `min_dip` so that sin δ_c > 0 when computing D_max.
+- The spec's "D·sinδ ≤ 1" label rule is implemented as vertical throw = taper·T_profile > 1 sample.
+- The ellipse is centred at the plane centre `c`, not at the max-throw point.
+- Realised aspect ≥ 2: the dip-direction taper multiplies the legacy vertical throw
+  profile (the 7a Gaussian in depth), so the slipping patch is no taller than L/2 and
+  usually shorter; A = 2 is the tip-line aspect, and the effective strike:dip aspect is ≥ 2.
+- D–L slope: n = 1 holds per fault (D_max = γL exactly). A naive population fit of
+  log D on log L gives slope ≈ 0.4 (Strata measured 0.38 over 122 faults), because γ spans
+  a decade (0.01–0.1) about as wide as D does, and that scatter dilutes the regression.
+  So the test regresses log(D_max/γ) on L measured by bisection, which does recover n.
+
+Numbers:
+- Closure kept volume (3 faults, 7b vs 7a): 97.98/98.34 % (32²×128), 98.93/98.99 (32²×256),
+  99.43/99.49 (64²×256), 99.01/98.90 (128²×256). The 98 % gate is pinned on 7a and the 7b floor is 97.5 %.
+- Evidence, 7a→7b, seeds 1/7/13: fault-label Jaccard 0.61/0.75/0.27; 92–96 % of stack voxels change.
+- Tip lengths L range from 1.5 to 15 km; seed 7 fault 2 shows both tips inside the cube.
+- Tile invariance: chunk 32 vs default chunks give identical decoded arrays for seeds 1/7/13 at 128²×256.
+
 ## Deferred (follow-ups)
 
+- Salt-flank fragments under heave: done in roadmap 7d (drag after
+  faulting, `salt_fault_order.rs`). The stair and Jaccard bars use the
+  references of the Strata ruling at e35b2b76 (see `salt-bodies.md`): stair
+  index against B = faults-off + faulted-undragged − flat (faults-off
+  ignores fault-made stairs; seed 15 0.989, sum 0.961 at c080c695), Jaccard against an
+  independent post-fault drag (master drags before faulting; min 0.9825,
+  mean 0.9953). Time-mode salt/fault label masks are the depth masks
+  through the new TWT (`time_masks_are_depth_masks_through_new_twt`).
 - Hockey-stick drag zone (throw ≥ 29.75). Faults are flagged
   `hockey_stick_deferred`, and the default throw range 5–29 avoids it.
 - Fault intersections volume and dilation; `fault_intersections` output.
@@ -256,6 +359,9 @@ switch has no effect, and the store equals d51ab237 either way.
   overlap and multiprocess children; the library APIs already support these.
 - PyO3 exposure. The Python extension (`synthoseis_mdio`) is MDIO I/O only
   today and has no geology-parameter binding pattern yet.
+- Bump PyO3 (currently 0.23.5, max Python 3.13) to a release that supports
+  Python 3.14, so nightlies and `rust-ci.yml` can drop the
+  `actions/setup-python` 3.12 pin once ubuntu-latest's default is safe again.
 - Faulting real geology once the toy three-layer horizons are replaced.
 
 ## How to run

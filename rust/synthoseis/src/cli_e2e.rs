@@ -21,7 +21,7 @@ pub fn run_e2e(
     samples: usize,
     chunk_shape: Option<[usize; 3]>,
     config: &RunConfig,
-    faults: usize,
+    faults: synthoseis_core::FaultConfig,
     filters: synthoseis_core::FilterConfig,
     rock: synthoseis_core::RockPhysicsConfig,
     geometry: synthoseis_core::ToyGeometry,
@@ -37,6 +37,29 @@ pub fn run_e2e(
     {
         eprintln!("warning: {w}");
     }
+    {
+        // NMO stretch limit (item 8a): exit 2 before any work.
+        let probe = synthoseis_core::pipeline::E2eConfig {
+            filters: filters.clone(),
+            rock_physics: rock.clone(),
+            geometry,
+            time: time.clone(),
+            ..Default::default()
+        };
+        let list: Vec<f64> = if geo_many {
+            if let Some(ref csv) = angles {
+                parse_angles_csv(csv).unwrap_or_default()
+            } else {
+                seismic_many.and_then(|n| angles_from_seismic_many(n).ok()).unwrap_or_default()
+            }
+        } else {
+            vec![synthoseis_core::pipeline_stream::DEFAULT_INCIDENCE_DEG]
+        };
+        if let Err(e) = probe.validate_propagation(&list) {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
     if geo_many {
         let angle_list = if let Some(ref csv) = angles {
             parse_angles_csv(csv).unwrap_or_else(|e| {
@@ -49,9 +72,9 @@ pub fn run_e2e(
                 std::process::exit(2);
             })
         };
-        let cfg = synthoseis_core::pipeline::E2eConfig {
+        let cfg = synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
             time: time.clone(),
-            faults: synthoseis_core::FaultConfig::with_count(faults),
+            faults: faults.clone(),
             filters: filters.clone(),
             seed,
             inline_count,
@@ -60,7 +83,7 @@ pub fn run_e2e(
             store_path: store.clone(),
             chunk_shape: chunk_shape.or_else(|| {
                 Some(synthoseis_core::resolve_chunk_shape(
-                    &synthoseis_core::pipeline::E2eConfig {
+                    &synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
                         time: time.clone(),
                         faults: Default::default(),
                         filters: Default::default(),
@@ -77,7 +100,8 @@ pub fn run_e2e(
             }),
             rock_physics: rock.clone(),
             geometry,
-        };
+        }
+        .with_geometry_cache();
         let (report, stats) =
             run_e2e_geometry_once_seismic_many(&cfg, &angle_list).unwrap_or_else(|e| {
                 eprintln!("geometry-once seismic-many failed: {e}");
@@ -115,7 +139,7 @@ pub fn run_e2e(
         });
         let resolved = chunk_shape.or_else(|| {
             Some(synthoseis_core::pipeline_stream::resolve_chunk_shape(
-                &synthoseis_core::pipeline::E2eConfig {
+                &synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
                     time: time.clone(),
                     faults: Default::default(),
                     filters: Default::default(),
@@ -170,9 +194,9 @@ pub fn run_e2e(
     }
 
     if chunked || chunk_shape.is_some() {
-        let cfg = synthoseis_core::pipeline::E2eConfig {
+        let cfg = synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
             time: time.clone(),
-            faults: synthoseis_core::FaultConfig::with_count(faults),
+            faults: faults.clone(),
             filters: filters.clone(),
             seed,
             inline_count,
@@ -181,7 +205,7 @@ pub fn run_e2e(
             store_path: store.clone(),
             chunk_shape: chunk_shape.or_else(|| {
                 Some(synthoseis_core::pipeline_stream::resolve_chunk_shape(
-                    &synthoseis_core::pipeline::E2eConfig {
+                    &synthoseis_core::pipeline::E2eConfig { maps_cache: Default::default(),
                         time: time.clone(),
                         faults: Default::default(),
                         filters: Default::default(),
@@ -198,7 +222,8 @@ pub fn run_e2e(
             }),
             rock_physics: rock.clone(),
             geometry,
-        };
+        }
+        .with_geometry_cache();
         let result = if overlap {
             synthoseis_core::run_e2e_streaming_overlapped(&cfg)
         } else {
@@ -323,10 +348,37 @@ pub fn print_geometry_summary(cfg: &synthoseis_core::pipeline::E2eConfig) {
     let nh = match g {
         synthoseis_core::ToyGeometry::Planar => 3,
         synthoseis_core::ToyGeometry::Layered => {
-            synthoseis_core::toy_geometry::layered_horizon_maps(cfg.seed, cfg.shape()).1
+            synthoseis_core::pipeline_stream::toy_horizon_maps_continuous(cfg).map_or_else(|| synthoseis_core::toy_geometry::layered_horizon_maps_with(cfg.seed, cfg.shape(), cfg.rock_physics.fold_config(), cfg.rock_physics.unconformity_config()).1, |m| m.1)
         }
     };
     println!("toy geometry: {} ({nh} horizons)", g.as_str());
+    if g == synthoseis_core::ToyGeometry::Layered {
+        match cfg.rock_physics.fold_config() {
+            Some(f) => println!("{}", synthoseis_core::toy_geometry::layered_fold_set(cfg.seed, cfg.shape(), f).summary()),
+            None => println!("folds: off (--legacy-fold-geometry)"),
+        }
+        match cfg.rock_physics.unconformity_config() {
+            Some(u) => {
+                let recs = synthoseis_core::pipeline_stream::unconformity_records(cfg);
+                if recs.is_empty() {
+                    println!("unconformities: none (cube of {nh} horizons has no room for {})", u.count);
+                }
+                for r in recs.iter() {
+                    println!("{}", r.summary());
+                }
+                println!(
+                    "unconformities: max dip {} samples/column, fill ratio {}, shale seal {}, exhumation burial {}",
+                    u.max_dip,
+                    u.fill_ratio,
+                    cfg.rock_physics.unconformity_shale.as_str(),
+                    if cfg.rock_physics.exhumation_burial { "on" } else { "off" },
+                );
+            }
+            None if cfg.rock_physics.legacy_fold_geometry => {}
+            None if cfg.rock_physics.legacy_unconformity => println!("unconformities: off (--legacy-unconformity)"),
+            None => println!("unconformities: off (--unconformities 0)"),
+        }
+    }
     if let Some(b) = synthoseis_core::salt::salt_body(cfg) {
         let nk = cfg.samples;
         println!(
@@ -372,13 +424,7 @@ pub fn print_geometry_summary(cfg: &synthoseis_core::pipeline::E2eConfig) {
     }
     let rp = &cfg.rock_physics;
     let lith = cfg.effective_lithology();
-    let sand = synthoseis_core::lithology::interval_sand(
-        lith,
-        cfg.seed,
-        nh.saturating_sub(1),
-        rp.sand_layer_fraction,
-        rp.sand_layer_thickness,
-    );
+    let sand = synthoseis_core::pipeline_stream::sealed_interval_sand(cfg, nh.saturating_sub(1));
     let n_sand = sand.iter().filter(|&&s| s).count();
     match lith {
         synthoseis_core::ToyLithology::Alternating => {
@@ -399,13 +445,7 @@ pub fn print_geometry_summary(cfg: &synthoseis_core::pipeline::E2eConfig) {
         } else {
             // `closure_units` takes all `nh` entries (the last is below the
             // deepest horizon).
-            let full = synthoseis_core::lithology::interval_sand(
-                lith,
-                cfg.seed,
-                nh,
-                rp.sand_layer_fraction,
-                rp.sand_layer_thickness,
-            );
+            let full = synthoseis_core::pipeline_stream::sealed_interval_sand(cfg, nh);
             let units = synthoseis_core::lithology::closure_units(&full);
             let multi = units.iter().filter(|(a, b)| b - a > 1).count();
             println!(
@@ -583,6 +623,11 @@ fn print_fault_summary(cfg: &synthoseis_core::pipeline::E2eConfig) {
         model.skipped().len(),
         voxels
     );
+    if cfg.faults.legacy_kinematics {
+        println!("fault kinematics: legacy vertical (--legacy-fault-kinematics)");
+    } else {
+        println!("fault kinematics: heave, min dip {} deg", cfg.faults.min_dip_deg);
+    }
 }
 
 pub fn run_single_worker_placeholder(config: &RunConfig, store: Option<PathBuf>, seed: u64) {

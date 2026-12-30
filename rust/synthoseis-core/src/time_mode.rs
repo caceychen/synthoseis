@@ -23,6 +23,26 @@ use crate::salt::SaltBody;
 
 static GPU_FALLBACK_LOG: Once = Once::new();
 
+/// NMO stretch (item 8a) of the stack at `angle_deg` on `axis`: `Some(S)`
+/// with `S = 1 / cos θ` when stretch is active and θ ≠ 0, else `None`
+/// (the unstretched master chain, bit for bit).
+pub fn stretch_factor(axis: &TimeAxis, angle_deg: f64) -> Option<f64> {
+    (axis.nmo_stretch && angle_deg != 0.0).then(|| synthoseis_seismic::nmo_stretch_factor(angle_deg))
+}
+
+/// The wavelet of the stack at `angle_deg`: `wavelet` unchanged, or, with
+/// NMO stretch active at θ ≠ 0 and a non-empty wavelet, the peak-preserving
+/// stretched Ricker `ricker(40·cos θ, dt, 1)` (= `w(t / S)`). An empty
+/// wavelet (bandpass replaces the Ricker, or raw reflectivity) stays empty.
+pub fn stretch_wavelet<'a>(axis: Option<&TimeAxis>, wavelet: &'a [f64], angle_deg: f64) -> std::borrow::Cow<'a, [f64]> {
+    match axis.and_then(|a| stretch_factor(a, angle_deg).map(|s| (a, s))) {
+        Some((a, _)) if !wavelet.is_empty() => std::borrow::Cow::Owned(
+            synthoseis_seismic::stretched_ricker(crate::pipeline::RICKER_PEAK_HZ, angle_deg, a.dt_ms),
+        ),
+        _ => std::borrow::Cow::Borrowed(wavelet),
+    }
+}
+
 /// Edge pads of the physical filter-edge rule (filter-edge spec §4.1–4.2),
 /// in output samples: `top` (`Pt`) above time 0 and `bottom` (`Pb`) below
 /// the window.
@@ -521,6 +541,40 @@ pub fn tile_twt_stats(
     t
 }
 
+/// Move the one-voxel surface marks of `(cols, nz)` depth columns onto the
+/// time axis by the crossing rule: a mark at depth voxel `kd` goes to the
+/// first output sample `n` with `k(n) >= kd` (`k(n)` as in
+/// [`resample_columns`]), i.e. the first sample at or below the surface.
+/// Exactly one output sample per mark, deterministic, per column (so
+/// tiling-invariant); point sampling would repeat a mark that a slow voxel
+/// spans and skip one that a fast stretch jumps over. A mark below the last
+/// output sample is dropped.
+pub fn resample_marks(depth: &[u8], nz: usize, t: &[f64], nt: usize, dt_ms: f64) -> Vec<u8> {
+    let cols = depth.len() / nz;
+    assert_eq!(t.len(), cols * (nz + 1));
+    let mut out = vec![0u8; cols * nt];
+    for c in 0..cols {
+        let tc = &t[c * (nz + 1)..(c + 1) * (nz + 1)];
+        for (kd, &v) in depth[c * nz..(c + 1) * nz].iter().enumerate() {
+            if v == 0 {
+                continue;
+            }
+            // First n with T_kd <= n dt (T is non-decreasing).
+            let mut n = (tc[kd] / dt_ms).max(0.0).ceil() as usize;
+            while n > 0 && tc[kd] <= (n - 1) as f64 * dt_ms {
+                n -= 1;
+            }
+            while (n as f64) * dt_ms < tc[kd] {
+                n += 1;
+            }
+            if n < nt {
+                out[c * nt + n] = v;
+            }
+        }
+    }
+    out
+}
+
 /// Point-sample `(cols, nz)` depth columns onto `(cols, nt)` time columns
 /// with the per-column times `t` (`nz + 1` per column), spec §3.4:
 /// `L_t[n] = L_z[k(n)]`, `k(n) = max{k : T_k ≤ t_n}`, short columns
@@ -547,6 +601,8 @@ pub struct OutputLabelTile {
     pub labels: Vec<u8>,
     pub faults: Option<Vec<u8>>,
     pub salt: Option<Vec<u8>>,
+    /// `unconformity_labels` (`None` without an applied unconformity).
+    pub unconf: Option<Vec<u8>>,
     /// Samples per column (`nt` in time mode, else `nz`).
     pub nk: usize,
 }
@@ -595,11 +651,18 @@ pub fn output_label_tile(
         crate::salt::salt_chunk(s, i0, i1, j0, j1, 0, nz, &mut out);
         out
     });
+    let depth_unconf = match model.horizon_maps() {
+        Some((maps, nh)) if crate::unconformity::applied(model.unconformities()).next().is_some() => Some(
+            crate::unconformity::label_tile(model.unconformities(), maps, nh, shape, i0, i1, j0, j1, fault_tile, salt),
+        ),
+        _ => None,
+    };
     match model.time() {
         None => OutputLabelTile {
             labels: depth_labels,
             faults: depth_faults,
             salt: depth_salt,
+            unconf: depth_unconf,
             nk: nz,
         },
         Some(axis) => {
@@ -609,6 +672,7 @@ pub fn output_label_tile(
                 labels: rs(&depth_labels),
                 faults: depth_faults.as_deref().map(rs),
                 salt: depth_salt.as_deref().map(rs),
+                unconf: depth_unconf.as_deref().map(|d| resample_marks(d, nz, &t, axis.nt, axis.dt_ms)),
                 nk: axis.nt,
             }
         }
@@ -621,6 +685,7 @@ pub struct OutputLabels {
     pub labels: Vec<u8>,
     pub faults: Option<Vec<u8>>,
     pub salt: Option<Vec<u8>>,
+    pub unconf: Option<Vec<u8>>,
     /// Output shape `(ni, nj, nk_out)`.
     pub shape: [usize; 3],
 }
@@ -638,6 +703,7 @@ pub fn generate_output_labels(cfg: &E2eConfig, labels: &[u8], model: &ElasticMod
             labels: labels.to_vec(),
             faults: crate::pipeline_stream::generate_fault_labels(cfg),
             salt: crate::salt::generate_salt_labels(cfg),
+            unconf: crate::pipeline_stream::generate_unconformity_labels(cfg),
             shape: oshape,
         };
     }
@@ -650,6 +716,9 @@ pub fn generate_output_labels(cfg: &E2eConfig, labels: &[u8], model: &ElasticMod
         labels: vec![0u8; ni * nj * nt],
         faults: faults.as_ref().map(|_| vec![0u8; ni * nj * nt]),
         salt: model.salt().map(|_| vec![0u8; ni * nj * nt]),
+        unconf: crate::unconformity::applied(model.unconformities())
+            .next()
+            .map(|_| vec![0u8; ni * nj * nt]),
         shape: oshape,
     };
     for i0 in (0..ni).step_by(ci) {
@@ -674,6 +743,9 @@ pub fn generate_output_labels(cfg: &E2eConfig, labels: &[u8], model: &ElasticMod
                         o[dst..dst + nt].copy_from_slice(&t[src..src + nt]);
                     }
                     if let (Some(o), Some(t)) = (out.salt.as_mut(), tile.salt.as_ref()) {
+                        o[dst..dst + nt].copy_from_slice(&t[src..src + nt]);
+                    }
+                    if let (Some(o), Some(t)) = (out.unconf.as_mut(), tile.unconf.as_ref()) {
                         o[dst..dst + nt].copy_from_slice(&t[src..src + nt]);
                     }
                 }
@@ -717,6 +789,48 @@ pub fn generate_salt_labels_output(cfg: &E2eConfig) -> Option<Vec<u8>> {
     generate_output_labels(cfg, &labels, &model).salt
 }
 
+/// The `fault_labels`, `salt_labels` and `unconformity_labels` masks in the
+/// output domain, each equal to its own `generate_*_labels_output`, but the
+/// time-mode model and the tile pass are built once for all three.
+pub fn generate_output_masks(cfg: &E2eConfig) -> [Option<Vec<u8>>; 3] {
+    if !cfg.time_enabled() {
+        return [
+            generate_fault_labels_output(cfg),
+            generate_salt_labels_output(cfg),
+            generate_unconformity_labels_output(cfg),
+        ];
+    }
+    let want = [
+        cfg.faults.enabled(),
+        cfg.effective_salt(),
+        crate::pipeline_stream::unconformity_applied(cfg),
+    ];
+    if !want.iter().any(|&w| w) {
+        return [None, None, None];
+    }
+    let (labels, shape) = crate::pipeline_stream::generate_labels(cfg);
+    let model = elastic_model(cfg, &labels, shape);
+    let o = generate_output_labels(cfg, &labels, &model);
+    [
+        o.faults.filter(|_| want[0]),
+        o.salt.filter(|_| want[1]),
+        o.unconf.filter(|_| want[2]),
+    ]
+}
+
+/// `unconformity_labels` in the output domain (`None` without an applied
+/// unconformity; equals [`crate::pipeline_stream::generate_unconformity_labels`]
+/// on the legacy axis).
+pub fn generate_unconformity_labels_output(cfg: &E2eConfig) -> Option<Vec<u8>> {
+    if !cfg.time_enabled() {
+        return crate::pipeline_stream::generate_unconformity_labels(cfg);
+    }
+    crate::pipeline_stream::unconformity_applied(cfg).then_some(())?;
+    let (labels, shape) = crate::pipeline_stream::generate_labels(cfg);
+    let model = elastic_model(cfg, &labels, shape);
+    generate_output_labels(cfg, &labels, &model).unconf
+}
+
 /// Root MDIO attributes of a time-mode store (spec §2): `time_conversion`
 /// `"vp-twt"`, `depth_step_m` and `twt_kernel`, plus `filter_edges`
 /// `"physical"` with the physical filter edges (filter-edge spec §5). The
@@ -734,6 +848,29 @@ pub fn write_time_attrs(store: &synthoseis_io::MdioStore, cfg: &E2eConfig) -> Re
     if !axis.legacy_filter_edges {
         attrs.push(("filter_edges", serde_json::json!(FILTER_EDGES_PHYSICAL)));
     }
+    store.set_root_attrs(&attrs).map_err(|e| e.to_string())?;
+    write_propagation_attrs(store, cfg, crate::pipeline_stream::DEFAULT_INCIDENCE_DEG)
+}
+
+/// MDIO root attributes of NMO stretch (item 8a) for the stack at
+/// `angle_deg`: `nmo_stretch` (bool), `nmo_stretch_S` (1 / cos θ, 1 when
+/// stretch is off) and `stretch_max`. Written only in time mode with
+/// stretch on, so `--legacy-propagation` stores stay byte-identical to
+/// master.
+pub fn write_propagation_attrs(
+    store: &synthoseis_io::MdioStore,
+    cfg: &E2eConfig,
+    angle_deg: f64,
+) -> Result<(), String> {
+    if !cfg.nmo_stretch_active() {
+        return Ok(());
+    }
+    let s = if angle_deg == 0.0 { 1.0 } else { synthoseis_seismic::nmo_stretch_factor(angle_deg) };
+    let attrs = vec![
+        ("nmo_stretch", serde_json::json!(true)),
+        ("nmo_stretch_S", serde_json::json!(s)),
+        ("stretch_max", serde_json::json!(cfg.time.stretch_max)),
+    ];
     store.set_root_attrs(&attrs).map_err(|e| e.to_string())
 }
 
@@ -793,6 +930,8 @@ pub struct RunSummary {
 }
 
 pub fn run_summary(cfg: &E2eConfig) -> RunSummary {
+    let cached = cfg.with_geometry_cache();
+    let cfg = &cached;
     let axis = cfg.time_axis();
     let reflectivity = cfg.effective_partial_voxels();
     if axis.is_none() && reflectivity.is_none() {

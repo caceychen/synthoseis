@@ -32,11 +32,12 @@ fn bits(v: &[f32]) -> Vec<u32> {
 /// partial voxels, time mode).
 fn demo(seed: u64, faults: usize) -> E2eConfig {
     E2eConfig {
+        time: synthoseis_core::TimeConfig { nmo_stretch: false, ..Default::default() },
         seed,
         inline_count: 32,
         crossline_count: 32,
         samples: 128,
-        faults: FaultConfig::with_count(faults),
+        faults: FaultConfig::legacy_with_count(faults),
         geometry: ToyGeometry::Layered,
         ..E2eConfig::default()
     }
@@ -46,6 +47,7 @@ fn demo(seed: u64, faults: usize) -> E2eConfig {
 /// predicted on the legacy depth-trend velocities (gassmann spec §7).
 fn legacy_rp(mut c: E2eConfig) -> E2eConfig {
     c.rock_physics.legacy_rock_physics = true;
+    c.rock_physics.legacy_fold_geometry = true;
     c
 }
 

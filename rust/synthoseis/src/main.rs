@@ -5,6 +5,8 @@
 
 mod cli_e2e;
 mod cli_jobs;
+mod cli_fold;
+mod cli_unconformity;
 mod cli_rock;
 
 use std::path::PathBuf;
@@ -94,6 +96,24 @@ enum Commands {
         /// `data/fault_labels` into the MDIO store.
         #[arg(long, default_value_t = 0)]
         faults: usize,
+        /// Legacy switch: vertical-only fault displacement (master ce905d9e,
+        /// bit for bit). By default the hanging wall also moves sideways by
+        /// the heave (spec-fault-kinematics 7a; docs/faults-port.md).
+        /// Requires --faults.
+        #[arg(long, default_value_t = false)]
+        legacy_fault_kinematics: bool,
+        /// Dip floor (degrees, 15-60, default 30) of the fault heave: the
+        /// heave is throw / tan(max(dip, floor)). Requires --faults; rejected
+        /// with --legacy-fault-kinematics.
+        #[arg(long)]
+        fault_min_dip: Option<f64>,
+        /// Legacy switch: keep the Gaussian lateral fault throw (with heave;
+        /// bit-identical to the 7a output). By default the throw tapers to
+        /// zero on an elliptical tip line sized by displacement-length
+        /// scaling (spec-fault-kinematics 7b). Requires --faults; rejected
+        /// with --legacy-fault-kinematics, which already turns it off.
+        #[arg(long, default_value_t = false)]
+        legacy_fault_profile: bool,
         /// Cube shape `NI,NJ,NK` for single-worker `--e2e --chunked` (default 8,8,8).
         #[arg(long)]
         shape: Option<String>,
@@ -253,6 +273,10 @@ enum Commands {
         legacy_salt_pv_maps: bool,
         #[command(flatten)]
         phys: cli_rock::PhysArgs,
+        #[command(flatten)]
+        folds: cli_fold::FoldArgs,
+        #[command(flatten)]
+        unconf: cli_unconformity::UnconformityArgs,
         /// Legacy switch: write the depth-sampled seismic as time (each depth
         /// sample = one 4 ms sample, an implied constant 2000 m/s), master
         /// f3720fb2 bit for bit. Default: convert to two-way time from the
@@ -282,11 +306,33 @@ enum Commands {
         /// --legacy-toy-depth. See docs/filters-port.md.
         #[arg(long, default_value_t = false)]
         legacy_filter_edges: bool,
+        /// NMO stretch (roadmap item 8a): each angle stack uses the wavelet
+        /// stretched by S = 1/cos(angle). On by default; this flag states it
+        /// explicitly. Angles whose stretch exceeds --stretch-max are
+        /// rejected (exit 2). See docs/nmo-stretch.md.
+        #[arg(long, default_value_t = false, conflicts_with = "legacy_propagation")]
+        nmo_stretch: bool,
+        /// Stretch limit s_max (fraction, 0.1-1.0, default 0.5): an angle
+        /// with S - 1 > s_max is a config error (48.19 deg at the default).
+        #[arg(long, value_name = "S_MAX", conflicts_with = "legacy_propagation")]
+        stretch_max: Option<f64>,
+        /// Legacy switch: master propagation, no NMO stretch (and, later, no
+        /// attenuation). Labels and angle stacks are byte-identical to
+        /// master c4daca54.
+        #[arg(long, default_value_t = false)]
+        legacy_propagation: bool,
         /// Legacy switch: keep fault labels inside the salt body (master
         /// 2b3850ba). By default data/fault_labels is fault AND NOT salt.
         /// See docs/salt-bodies.md.
         #[arg(long, default_value_t = false)]
         fault_labels_through_salt: bool,
+        /// Legacy switch: drag horizons against salt before faulting (master
+        /// 481805cc, bit for bit). By default the layer labels are faulted
+        /// from undragged maps and the salt drag is applied afterwards per
+        /// output column (spec-salt-fault-order). Implied by
+        /// --legacy-fault-kinematics.
+        #[arg(long, default_value_t = false)]
+        legacy_salt_fault_order: bool,
         /// Opt out of partial voxels (on by default since PR B2): whole-voxel
         /// rasterisation, byte for byte as master d8b96e69's default. Stacks
         /// change by default without it. Rejected with --toy-geometry planar
@@ -759,6 +805,9 @@ fn main() {
             worker_id,
             gpu,
             faults,
+            legacy_fault_kinematics,
+            fault_min_dip,
+            legacy_fault_profile,
             shape,
             bandpass,
             lateral_filter,
@@ -789,12 +838,18 @@ fn main() {
             salt_legacy_vs,
             legacy_salt_pv_maps,
             phys,
+            folds,
+            unconf,
             legacy_depth_as_time,
             dt_ms,
             twt_samples,
             twt_kernel,
             legacy_filter_edges,
+            nmo_stretch,
+            stretch_max,
+            legacy_propagation,
             fault_labels_through_salt,
+            legacy_salt_fault_order,
             legacy_whole_voxels,
             partial_voxel_reflectivity,
         }) => {
@@ -829,6 +884,16 @@ fn main() {
                 );
                 std::process::exit(2);
             }
+            let fault_cfg = parse_fault_kinematics(
+                faults,
+                legacy_fault_kinematics,
+                fault_min_dip,
+                legacy_fault_profile,
+            )
+                .unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
             if (faults > 0 || shape.is_some())
                 && !(e2e
                     && chunked
@@ -911,6 +976,7 @@ fn main() {
                 eprintln!("{e}");
                 std::process::exit(2);
             });
+            let rock = apply_salt_fault_order(rock, legacy_salt_fault_order, legacy_fault_kinematics);
             let (inline_count, crossline_count, samples) = if let Some(ref s) = shape {
                 parse_shape(s).unwrap_or_else(|e| {
                     eprintln!("{e}");
@@ -934,6 +1000,12 @@ fn main() {
                 eprintln!("{e}");
                 std::process::exit(2);
             });
+            let mut time = time;
+            crate::cli_jobs::apply_propagation(&mut time, nmo_stretch, stretch_max, legacy_propagation)
+                .unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
             let mut rock = rock;
             rock.partial_voxels = parse_partial_voxels(
                 legacy_whole_voxels,
@@ -953,6 +1025,8 @@ fn main() {
                 legacy_closure_contact_cap,
             )
             .and_then(|r| cli_rock::apply_rock_physics(r, &phys))
+            .and_then(|r| cli_fold::apply_folds(r, geometry, &folds))
+            .and_then(|r| cli_unconformity::apply_unconformities(r, geometry, &unconf))
             .unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(2);
@@ -972,6 +1046,10 @@ fn main() {
             };
             if e2e {
                 if let Err(e) = probe.validate_time() {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+                if let Err(e) = probe.validate_propagation(&[]) {
                     eprintln!("{e}");
                     std::process::exit(2);
                 }
@@ -1065,7 +1143,7 @@ fn main() {
                     samples,
                     chunk_shape,
                     &config,
-                    faults,
+                    fault_cfg,
                     filters,
                     rock,
                     geometry,
@@ -1081,9 +1159,68 @@ fn main() {
     }
 }
 
+/// Fault configuration of `--faults N [--legacy-fault-kinematics |
+/// --fault-min-dip D]`. Errors (exit 2) for a dip outside 15-60, a dip with
+/// the legacy switch, or any switch without faults. `--legacy-fault-profile`
+/// with `--legacy-fault-kinematics` is accepted with a note.
+/// `--legacy-salt-fault-order`, implied by `--legacy-fault-kinematics`
+/// (both accepted, with a note).
+fn apply_salt_fault_order(
+    mut rock: synthoseis_core::RockPhysicsConfig,
+    legacy_salt_fault_order: bool,
+    legacy_fault_kinematics: bool,
+) -> synthoseis_core::RockPhysicsConfig {
+    if legacy_salt_fault_order && legacy_fault_kinematics {
+        eprintln!("note: --legacy-fault-kinematics already implies --legacy-salt-fault-order");
+    }
+    rock.legacy_salt_fault_order = legacy_salt_fault_order || legacy_fault_kinematics;
+    rock
+}
+
+pub fn parse_fault_kinematics(
+    faults: usize,
+    legacy: bool,
+    min_dip: Option<f64>,
+    legacy_profile: bool,
+) -> Result<synthoseis_core::FaultConfig, String> {
+    if faults == 0 && (legacy || min_dip.is_some() || legacy_profile) {
+        return Err("--legacy-fault-kinematics / --fault-min-dip / --legacy-fault-profile have no effect without --faults".into());
+    }
+    if legacy && legacy_profile {
+        // Accepted so sweep scripts can always pass the full legacy set.
+        eprintln!("note: --legacy-fault-kinematics implies the legacy fault profile; --legacy-fault-profile is redundant");
+    }
+    if legacy && min_dip.is_some() {
+        return Err("--fault-min-dip has no effect with --legacy-fault-kinematics (no heave)".into());
+    }
+    let mut c = synthoseis_core::FaultConfig::with_count(faults);
+    c.legacy_kinematics = legacy;
+    c.legacy_profile = legacy_profile;
+    if let Some(d) = min_dip {
+        if !(15.0..=60.0).contains(&d) {
+            return Err(format!("--fault-min-dip {d} outside 15..=60 degrees"));
+        }
+        c.min_dip_deg = d;
+    }
+    Ok(c)
+}
+
 #[cfg(test)]
 mod tests {
     use synthoseis_core::{ClosureMinimum, RockPhysicsConfig};
+
+    #[test]
+    fn legacy_fault_profile_flag_parses_and_is_checked() {
+        use super::parse_fault_kinematics as p;
+        assert!(!p(3, false, None, false).unwrap().legacy_profile);
+        assert!(p(3, false, None, true).unwrap().legacy_profile);
+        assert!(p(3, false, Some(45.0), true).unwrap().legacy_profile);
+        assert!(p(0, false, None, true).is_err());
+        // Legacy kinematics implies the legacy profile: the pair is accepted.
+        let both = p(3, true, None, true).unwrap();
+        assert!(both.legacy_kinematics && both.legacy_profile);
+        assert!(p(0, true, None, true).is_err());
+    }
 
     /// Multi-process workers rebuild the closure options from these flags,
     /// and clap accepts them.
@@ -1166,11 +1303,16 @@ mod tests {
             salt_legacy_vs,
             legacy_salt_pv_maps,
             phys,
+            folds,
+            unconf,
             legacy_depth_as_time,
             dt_ms,
             twt_samples,
             twt_kernel,
             legacy_filter_edges,
+            nmo_stretch,
+            stretch_max,
+            legacy_propagation,
             fault_labels_through_salt,
             legacy_whole_voxels,
             partial_voxel_reflectivity,
@@ -1222,6 +1364,8 @@ mod tests {
             legacy_filter_edges,
         )
         .unwrap();
+        let mut time = time;
+        crate::cli_jobs::apply_propagation(&mut time, nmo_stretch, stretch_max, legacy_propagation).unwrap();
         rock.partial_voxels = super::parse_partial_voxels(
             legacy_whole_voxels,
             partial_voxel_reflectivity.as_deref(),
@@ -1237,8 +1381,60 @@ mod tests {
             legacy_closure_contact_cap,
         )
         .and_then(|r| super::cli_rock::apply_rock_physics(r, &phys))
+        .and_then(|r| super::cli_fold::apply_folds(r, geometry, &folds))
+        .and_then(|r| super::cli_unconformity::apply_unconformities(r, geometry, &unconf))
         .unwrap();
         (rock, geometry, time)
+    }
+
+    /// Every unconformity flag reaches multi-process workers: the worker
+    /// argv (`cli_jobs::worker_args`, the one the spawn site uses) rebuilds
+    /// the same unconformity configuration through `main`'s parse chain.
+    /// The CLI's `--multiprocess` rejects `--shape` and the default cube is
+    /// below the margins of D10, so end-to-end store equality across the
+    /// writers is in `synthoseis-core/tests/unconformity.rs`
+    /// (`t6_every_writer_produces_the_same_store_content`).
+    #[test]
+    fn unconformity_flags_reach_multiprocess_workers() {
+        let argv = |extra: &[&str]| -> Vec<String> {
+            ["synthoseis", "run", "--e2e", "--chunked"]
+                .iter()
+                .chain(extra)
+                .map(|s| s.to_string())
+                .collect()
+        };
+        for extra in [
+            &[][..],
+            &["--unconformities", "0"][..],
+            &["--unconformities", "2", "--unconformity-position", "0.3"][..],
+            &["--legacy-unconformity"][..],
+            &["--legacy-fold-geometry"][..],
+            &["--legacy-fold-geometry", "--legacy-unconformity"][..],
+            &["--no-exhumation-burial", "--unconformity-shale", "none"][..],
+            &["--unconformity-shale", "above"][..],
+            &["--unconformity-shale", "both", "--unconformity-fill-ratio", "3.5"][..],
+            &[
+                "--unconformity-level", "0.42", "--unconformity-relief-m", "20.5",
+                "--unconformity-max-dip", "0.35", "--unconformity-fill-ratio", "1.25",
+                "--unconformity-position", "0.7",
+            ][..],
+            &["--unconformity-relief-m", "0"][..],
+            &["--toy-geometry", "planar"][..],
+            &["--legacy-toy-depth"][..],
+        ] {
+            let (rock, geometry, time) = rebuild_from_argv(&argv(extra));
+            let mut worker = argv(&[]);
+            worker.extend(crate::cli_jobs::worker_args(&rock, &time, geometry));
+            let (back, back_geometry, _) = rebuild_from_argv(&worker);
+            assert_eq!(back_geometry, geometry, "{extra:?}");
+            assert_eq!(back.unconformity, rock.unconformity, "{extra:?}");
+            assert_eq!(back.unconformity_shale, rock.unconformity_shale, "{extra:?}");
+            assert_eq!(back.exhumation_burial, rock.exhumation_burial, "{extra:?}");
+            // `--legacy-fold-geometry` implies no unconformities, so the
+            // worker needs no `--legacy-unconformity` next to it.
+            assert_eq!(back.unconformity_config(), rock.unconformity_config(), "{extra:?}");
+            assert_eq!(back.legacy_fold_geometry, rock.legacy_fold_geometry, "{extra:?}");
+        }
     }
 
     /// `--salt-legacy-vs` (and the other salt switches) reach multi-process
@@ -1327,6 +1523,22 @@ mod tests {
                 "--shale-phi0",
                 "0.6",
             ][..],
+            &["--legacy-fold-geometry"][..],
+            &["--legacy-fold-geometry", "--legacy-rock-physics", "--salt-legacy-vs"][..],
+            &[
+                "--fold-style",
+                "parallel",
+                "--folds-cylindrical",
+                "2",
+                "--folds-domes",
+                "0",
+                "--bin-m",
+                "25",
+                "--fold-growth",
+                "0.5",
+                "--fold-max-dip",
+                "1.5",
+            ][..],
         ] {
             let (rock, geometry, time) = rebuild_from_argv(&argv(extra));
             let mut worker = argv(&[]);
@@ -1362,12 +1574,25 @@ mod tests {
                 back.0.phys, rock.phys,
                 "{extra:?}: physical parameters in the worker config"
             );
+            let fold_flag = |a: &str| a.starts_with("--fold") || a == "--bin-m";
             let params = extra.iter().any(|a| {
                 a.starts_with("--")
                     && !a.starts_with("--legacy")
                     && !a.starts_with("--salt")
                     && *a != "--no-salt"
+                    && !fold_flag(a)
             });
+            assert_eq!(
+                back.0.legacy_fold_geometry,
+                extra.contains(&"--legacy-fold-geometry"),
+                "{extra:?}: --legacy-fold-geometry in the worker config"
+            );
+            assert_eq!(back.0.fold, rock.fold, "{extra:?}: fold config in the worker config");
+            assert_eq!(
+                rock.fold != synthoseis_core::FoldConfig::default(),
+                extra.iter().any(|a| fold_flag(a)),
+                "{extra:?}: fold flags parsed"
+            );
             assert_eq!(
                 rock.phys != synthoseis_core::PhysParams::default(),
                 params,

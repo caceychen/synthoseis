@@ -3,6 +3,9 @@
 /// Labels remain a full u8 volume. Angle samples are fused per spatial tile
 /// (full nk for the wavelet) and written via [`MdioStore::write_chunk`].
 pub fn run_e2e_streaming(cfg: &E2eConfig) -> Result<(E2eReport, WorkingSetStats), String> {
+    synthoseis_rpm::reset_run_records();
+    let cached = cfg.with_geometry_cache();
+    let cfg = &cached;
     let path = cfg
         .store_path
         .as_ref()
@@ -10,6 +13,7 @@ pub fn run_e2e_streaming(cfg: &E2eConfig) -> Result<(E2eReport, WorkingSetStats)
         .clone();
 
     SeismicFilters::from_config(cfg)?;
+    cfg.validate_propagation(&[crate::pipeline_stream::DEFAULT_INCIDENCE_DEG])?;
     let (labels, shape) = generate_labels(cfg);
     let filters = SeismicFilters::resolve(cfg, &labels, shape)?;
     // Output shape: `(ni, nj, nt)` in time mode (labels are point-sampled
@@ -50,7 +54,11 @@ pub fn run_e2e_streaming(cfg: &E2eConfig) -> Result<(E2eReport, WorkingSetStats)
     if trends.salt().is_some() {
         store.ensure_salt_labels_array().map_err(|e| e.to_string())?;
     }
+    if trends.has_unconformity() {
+        store.ensure_unconformity_labels_array().map_err(|e| e.to_string())?;
+    }
     let mut chunk_salt = Vec::new();
+    let mut chunk_unconf = Vec::new();
     let wavelet = cfg.ricker();
     stats.observe(wavelet.len() * 8 + trends.model_bytes());
 
@@ -142,6 +150,12 @@ pub fn run_e2e_streaming(cfg: &E2eConfig) -> Result<(E2eReport, WorkingSetStats)
                     out_labels.chunk(t, k0, k1, &mut chunk_salt);
                     store
                         .write_salt_labels_chunk([i_chunk, j_chunk, k_chunk], &chunk_salt)
+                        .map_err(|e| e.to_string())?;
+                }
+                if let Some(t) = &out_labels.unconf {
+                    out_labels.chunk(t, k0, k1, &mut chunk_unconf);
+                    store
+                        .write_unconformity_labels_chunk([i_chunk, j_chunk, k_chunk], &chunk_unconf)
                         .map_err(|e| e.to_string())?;
                 }
                 stats_samples.extend_from_slice(&chunk_angles);

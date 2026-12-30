@@ -110,11 +110,15 @@ pub fn run_e2e_geometry_once_seismic_many(
     cfg: &E2eConfig,
     angles: &[f64],
 ) -> Result<(GeometryOnceReport, WorkingSetStats), String> {
+    synthoseis_rpm::reset_run_records();
+    let cached = cfg.with_geometry_cache();
+    let cfg = &cached;
     if angles.is_empty() {
         return Err("angles list must be non-empty".into());
     }
 
     SeismicFilters::from_config(cfg)?;
+    cfg.validate_propagation(angles)?;
     // One geology pass by construction (parallel tests share GENERATE_LABELS_CALLS,
     // so we do not delta-check the global here).
     let (labels, shape) = generate_labels(cfg);
@@ -204,6 +208,10 @@ pub fn run_e2e_geometry_once_seismic_many(
         if let Some(ref base) = cfg.store_path {
             let path = angle_store_path(base, angle_deg);
             write_e2e_mdio_chunked(&path, cfg, &volumes)?;
+            {
+                let st = MdioStore::open(&path).map_err(|e| e.to_string())?;
+                crate::time_mode::write_propagation_attrs(&st, cfg, angle_deg)?;
+            }
             let opened = MdioStore::open(&path).map_err(|e| e.to_string())?;
             let back_angles = opened.read_volume().map_err(|e| e.to_string())?;
             let back_labels = opened.read_labels_u8().map_err(|e| e.to_string())?;
@@ -293,7 +301,7 @@ mod tests {
 
     #[test]
     fn geometry_once_labels_identical_and_stacks_match_single_angle() {
-        let cfg = E2eConfig {
+        let cfg = E2eConfig { maps_cache: Default::default(),
             time: Default::default(),
             geometry: crate::ToyGeometry::Planar,
             faults: Default::default(),
@@ -339,7 +347,7 @@ mod tests {
     fn geometry_once_mdio_sibling_stores() {
         let dir = tempdir().unwrap();
         let base = dir.path().join("out.mdio");
-        let cfg = E2eConfig {
+        let cfg = E2eConfig { maps_cache: Default::default(),
             time: Default::default(),
             geometry: crate::ToyGeometry::Planar,
             faults: Default::default(),
@@ -372,7 +380,7 @@ mod tests {
 
     #[test]
     fn geometry_once_does_not_regenerate_geology_n_times() {
-        let cfg = E2eConfig {
+        let cfg = E2eConfig { maps_cache: Default::default(),
             time: Default::default(),
             geometry: crate::ToyGeometry::Planar,
             faults: Default::default(),
@@ -404,7 +412,7 @@ mod tests {
 
     /// Planar 16×16×32 cube of the geometry-once tests.
     fn geometry_once_cfg() -> E2eConfig {
-        E2eConfig {
+        E2eConfig { maps_cache: Default::default(),
             time: Default::default(),
             geometry: crate::ToyGeometry::Planar,
             faults: Default::default(),

@@ -164,6 +164,7 @@ fn legacy_kinds(fx: &Value, fluids: bool) -> (Vec<f32>, Vec<VoxelKind>) {
                     layer: (age[g] - 1) as usize,
                     ng: ng[g],
                     fluid,
+                    extra_m: 0.0,
                 }
             }
         })
@@ -380,7 +381,7 @@ fn dome_closure_selects_fluid_above_contact() {
 }
 
 fn cfg(seed: u64, shape: [usize; 3], chunks: [usize; 3], faults: usize) -> E2eConfig {
-    E2eConfig {
+    E2eConfig { maps_cache: Default::default(),
         time: synthoseis_core::TimeConfig::legacy(),
         geometry: synthoseis_core::ToyGeometry::Planar,
         seed,
@@ -389,7 +390,7 @@ fn cfg(seed: u64, shape: [usize; 3], chunks: [usize; 3], faults: usize) -> E2eCo
         samples: shape[2],
         store_path: None,
         chunk_shape: Some(chunks),
-        faults: FaultConfig::with_count(faults),
+        faults: FaultConfig::legacy_with_count(faults),
         filters: FilterConfig::default(),
         rock_physics: RockPhysicsConfig::default(),
     }
@@ -397,6 +398,7 @@ fn cfg(seed: u64, shape: [usize; 3], chunks: [usize; 3], faults: usize) -> E2eCo
 
 fn legacy(c: E2eConfig) -> E2eConfig {
     E2eConfig {
+        time: synthoseis_core::TimeConfig { nmo_stretch: false, ..c.time.clone() },
         rock_physics: RockPhysicsConfig::legacy_toy(),
         ..c
     }
