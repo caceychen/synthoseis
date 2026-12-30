@@ -66,6 +66,12 @@ export interface SimulationConfig {
   legacy_noise_angle_weights?: boolean;
   /** true reproduces the noise level from before the seabed-mask fix */
   legacy_noise_seabed?: boolean;
+  legacy_partial_voxel_lithology?: boolean;
+  legacy_histogram_normalization?: boolean;
+  legacy_water_shear?: boolean;
+  legacy_postcritical_real_part?: boolean;
+  legacy_depth_as_time?: boolean;
+  legacy_augmentation_seabed?: boolean;
 }
 
 export interface RunRecord {

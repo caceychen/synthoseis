@@ -81,7 +81,31 @@ def _zoep_pp_complex(
         ff * (bb * ct / _vp1 - cc * ct2 / _vp2)
         - hh * p * p * (aa + coef * ct / _vp1 * cp2 / _vs2)
     )
-    return (num / det).real
+    return num / det
+
+
+@numba.njit(fastmath=False, cache=True, boundscheck=False)
+def _fluid_pp_complex(_vp1, _vs1, _rho1, _vp2, _vs2, _rho2, theta_c):
+    """PP reflectivity when a layer has no shear strength (Vs = 0, e.g. seawater).
+
+    Liquid over liquid: acoustic ``(Z2 - Z1) / (Z2 + Z1)`` with ``Z = rho vp / cos``.
+    Liquid over solid (the seabed; Brekhovskikh 1980, Mavko et al. 2009 sec. 3.1):
+    ``(Zp2 cos^2 2phi2 + Zs2 sin^2 2phi2 - Z1) / (same + Z1)``,
+    ``Zp2 = rho2 vp2 / cos theta2``, ``Zs2 = rho2 vs2 / cos phi2``. Solid over liquid
+    (not produced by the model) falls back to the elastic formula with a
+    near-zero lower shear velocity. Complex for post-critical angles.
+    """
+    p = cmath.sin(theta_c) / _vp1
+    z1 = _rho1 * _vp1 / cmath.cos(theta_c)
+    zp2 = _rho2 * _vp2 / cmath.cos(cmath.asin(p * _vp2))
+    if _vs1 <= 0.0 and _vs2 <= 0.0:
+        return (zp2 - z1) / (zp2 + z1)
+    if _vs1 <= 0.0:
+        phi2 = cmath.asin(p * _vs2)
+        zs2 = _rho2 * _vs2 / cmath.cos(phi2)
+        zt = zp2 * cmath.cos(2.0 * phi2) ** 2 + zs2 * cmath.sin(2.0 * phi2) ** 2
+        return (zt - z1) / (zt + z1)
+    return _zoep_pp_complex(_vp1, _vs1, _rho1, _vp2, 1e-3, _rho2, theta_c, True)
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True, boundscheck=False)
@@ -95,8 +119,16 @@ def zoeppritz_all_angles(
     angles_rad: np.ndarray,
     out: np.ndarray,
     exact: bool = True,
+    out_imag: np.ndarray = np.zeros((1, 1, 1, 1), dtype=np.float32),
+    store_imag: bool = False,
 ) -> None:
     """Fill ``out[a, i, j, k]`` with PP reflectivity for all angles.
+
+    The coefficient is complex past a critical angle. ``out`` gets its real
+    part; with ``store_imag`` its imaginary part goes to ``out_imag`` (same
+    shape as ``out``), otherwise it is dropped (the original behaviour).
+    Interfaces where a layer has Vs = 0 use the liquid formulas
+    (``_fluid_pp_complex``).
 
     ``exact=True`` (default) is Aki & Richards (1980) eq. 5.40 (equals bruges
     ``zoeppritz_rpp``). ``exact=False`` reproduces the legacy expression,
@@ -154,8 +186,17 @@ def zoeppritz_all_angles(
             # Precompute sample-only quantities that do not depend on
             # the incident angle — saves work proportional to n_angles.
             dd = 2.0 * (_rho2 * _vs2 * _vs2 - _rho1 * _vs1 * _vs1)
+            fluid = _vs1 <= 0.0 or _vs2 <= 0.0
 
             for a in range(n_ang):
+                if fluid:
+                    r = _fluid_pp_complex(
+                        _vp1, _vs1, _rho1, _vp2, _vs2, _rho2, complex(angles_rad[a], 0.0)
+                    )
+                    out[a, i, j, k] = np.float32(r.real)
+                    if store_imag:
+                        out_imag[a, i, j, k] = np.float32(r.imag)
+                    continue
                 sin_theta = sin_theta_arr[a]
                 ct = cos_theta_arr[a]
 
@@ -188,13 +229,17 @@ def zoeppritz_all_angles(
                         - hh * p * p * (aa + coef * ct / _vp1 * cp2 / _vs2)
                     )
                     out[a, i, j, k] = np.float32(num / det)
+                    if store_imag:
+                        out_imag[a, i, j, k] = np.float32(0.0)
                 else:
                     # --- Complex fallback for post-critical --------
                     theta_c = complex(angles_rad[a], 0.0)
                     r = _zoep_pp_complex(
                         _vp1, _vs1, _rho1, _vp2, _vs2, _rho2, theta_c, exact,
                     )
-                    out[a, i, j, k] = np.float32(r)
+                    out[a, i, j, k] = np.float32(r.real)
+                    if store_imag:
+                        out_imag[a, i, j, k] = np.float32(r.imag)
 
 
 def compute_rfc_volumes(
@@ -204,9 +249,11 @@ def compute_rfc_volumes(
     angles_deg,
     out: np.ndarray,
     exact: bool = True,
+    out_imag: np.ndarray | None = None,
 ) -> None:
     """Fill ``out`` with per-angle PP reflectivity (``exact``: textbook form,
-    see ``zoeppritz_all_angles``).
+    see ``zoeppritz_all_angles``); ``out_imag`` (optional, same shape) gets the
+    imaginary part of post-critical coefficients.
 
     Shapes: ``vp/vs/rho`` = ``(il, xl, z)``; ``out`` = ``(n_ang, il, xl, z-1)``.
 
@@ -221,4 +268,7 @@ def compute_rfc_volumes(
     rho1 = np.ascontiguousarray(rho[:, :, :-1], dtype=np.float32)
     rho2 = np.ascontiguousarray(rho[:, :, 1:], dtype=np.float32)
     angles_rad = np.deg2rad(np.asarray(angles_deg, dtype=np.float64))
-    zoeppritz_all_angles(vp1, vs1, rho1, vp2, vs2, rho2, angles_rad, out, bool(exact))
+    if out_imag is None:
+        zoeppritz_all_angles(vp1, vs1, rho1, vp2, vs2, rho2, angles_rad, out, bool(exact))
+    else:
+        zoeppritz_all_angles(vp1, vs1, rho1, vp2, vs2, rho2, angles_rad, out, bool(exact), out_imag, True)

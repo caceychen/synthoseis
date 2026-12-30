@@ -110,15 +110,11 @@ Found during the live check:
   `Seismic.hilterman_noise_weights` (radians, = the Rust default);
   `legacy_noise_angle_weights: true` reproduces earlier runs byte for byte.
   See [session-2026-12-30-handoff.md](session-2026-12-30-handoff.md).
-- Fixed (30 Dec 2026): the noise level was measured from about 0.21 x the
-  seabed sample (included the seabed reflection; noise about 1.5x too strong).
-  `legacy_noise_seabed: true` reproduces it.
-- Fixed (30 Dec 2026): with `model_qc_volumes`, angle-stack files held the wrong
-  angle (the files named 7/15/24 degrees held 0/7/15), full stacks included the
-  QC angles and RMO zeroed two channels.
-- Open physics issues (depth vs time axis, water shear velocity, post-critical
-  phase, histogram-normalised amplitudes, partial-voxel lithology): see
-  [session-2026-12-30-handoff.md](session-2026-12-30-handoff.md#3a-review-rock-physics-and-code).
+- Fixed (30 Dec 2026), each with a `legacy_*` switch: noise level window
+  (included the seabed reflection), stack files with QC volumes holding the wrong
+  angle, depth used as time (now two-way time), seawater shear velocity,
+  post-critical phase, histogram-normalised amplitudes, partial-voxel lithology.
+  See [new-baseline-validation.md](new-baseline-validation.md).
 - Rust golden `zoeppritz_fix::legacy_zoeppritz_reproduces_master_33a3a93`
   fails (also on the base; `rust/Cargo.lock` not committed).
 

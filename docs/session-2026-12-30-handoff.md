@@ -79,8 +79,9 @@ therefore included the **seabed reflection** (|r| ≈ 0.38, about 70 times typic
 sub-seabed reflectivity), which inflated the measured level.
 
 Measured on a seeded 50 × 50 × 400 model: reflectivity std 0.0238 (old window)
-vs 0.0157 (below the seabed). **Old runs had about 1.5× too much noise, i.e. an
-effective signal-to-noise ratio about 3.6 dB lower than configured.**
+vs 0.0157 (below the seabed). **Old runs had too much noise: the effective
+signal-to-noise ratio was 3.6 dB lower than configured in this model, 1.2 dB
+in the larger salt model of the validation; it depends on the model.**
 
 Fix: `Seismic.noise_mask_top` measures from the seabed (= the Rust default).
 `legacy_noise_seabed: true` reproduces earlier runs (verified byte for byte on
@@ -108,16 +109,23 @@ re-checked on real model output.
 No legacy option for 1–3: reproducing mislabelled files has no use. If you
 need old QC-on outputs, check out an older commit.
 
-### Not fixed: your decision (ranked)
+### Fixed in the third round (all remaining items)
 
-| # | Problem | Why not fixed now |
-| --- | --- | --- |
-| A | **Depth vs time.** The vertical axis is built in depth (sample × `digi` metres drives the rock-physics trends), but filters, `sample_rate_ms` and the wedge/gather previews treat `digi` as milliseconds. A 4 m cell at 3000 m/s is 2.7 ms two-way time, not 4 ms, so frequencies, tuning thickness and event times are not physical | The biggest physics issue, but fixing it means a depth-to-time conversion of every volume and label. The Rust engine already does this ([depth-to-time.md](depth-to-time.md)); porting it is a project |
-| B | **Seawater has shear velocity 1000 m/s** (`Seismic.water_properties`). Water has none; at 30° the seabed reflection is 0.504 instead of 0.535 | Needs an acoustic–elastic Zoeppritz branch (the kernel divides by Vs); affects only the seabed event |
-| C | **Post-critical reflectivity loses its phase**: the kernel keeps only the real part of a complex coefficient (e.g. 124° phase at 40° for a strong velocity increase such as salt) | Needs complex convolution or a post-critical mask; matters for salt and hard interfaces at far angles |
-| D | **"Normalized" volumes are histogram-equalised**: a nonlinear mapping (shared by all angles) that distorts amplitude ratios, so intercept/gradient are not preserved; the "final" AVA labels are measured on these | Design choice. For quantitative AVO use the non-normalised `seismicCubes_*_degrees` files |
-| E | **Partial-voxel lithology counts each voxel's first contribution twice** (e.g. 25 % sand voxel labelled 0.5); net-to-gross is correct. Original code, kept on purpose by the vectorised port | Changes geology labels; needs its own legacy option |
-| F | The optional `backus` mixing averages λ and μ separately (vertical Vp error about −18 %); the default `inv_vel` is not affected | Not used by default |
+| # | Problem | Fix | Old behaviour |
+| --- | --- | --- | --- |
+| A | Depth used as time | `datagenerator/depth_to_time.py`: reflectivity placed at its two-way time, labels, properties and earlier-written stores resampled; new `horizons/twt_maps.zarr`, `seismic/model_bottom_twt_ms.zarr` | `legacy_depth_as_time` |
+| B | Seawater Vs 1000 m/s | Vs = 0 and a liquid–solid Zoeppritz branch in the kernel | `legacy_water_shear` |
+| C | Post-critical phase dropped | complex coefficients kept; the imaginary part becomes the Hilbert (quadrature) response | `legacy_postcritical_real_part` |
+| D | Histogram normalisation distorted AVO | one shared linear scaling | `legacy_histogram_normalization` |
+| E | Partial-voxel lithology counted twice | counted once | `legacy_partial_voxel_lithology` |
+| F | Backus mixing 18 % low | vertical C33/C44 averages | none (not used by default) |
+| – | Augmentation seabed fix of 23 Dec had no switch | added | `legacy_augmentation_seabed` |
+
+Validation of all of it, and the limits (empty samples below the model base,
+linear interface timing, a pre-existing 1–2 cell seabed label offset):
+[new-baseline-validation.md](new-baseline-validation.md) and
+[validation/report.md](validation/report.md) (17 of 17 checks pass; with every
+legacy switch on the output is byte-identical to the code before this month).
 
 ## 3b. Disk space: use /scratch, not /tmp
 
@@ -140,7 +148,8 @@ large runs. Tests: `pytest --basetemp=/scratch/$USER/tmp/pytest`.
 
 | Suite | Result |
 | --- | --- |
-| Python (`pytest tests`, MDIO binding tests excluded: they need the Rust extension) | 969 passed, 34 expected failures (xfail), after all fixes |
+| Python (`pytest tests`, MDIO binding tests excluded: they need the Rust extension) | 985 passed, 34 expected failures (xfail), after all fixes |
+| Baseline validation (`scripts/validate_baseline.py`) | 17 of 17 checks pass ([report](validation/report.md)) |
 | Web app (`npx vitest run`, `tsc`) | 201 passed, type check clean |
 | Rust (`cargo test --workspace`) | **Not run locally**: the upstream merge added crate versions that are not cached, and the proxy blocks crates.io. Upstream's nightly CI passed on the same Rust code |
 
@@ -166,22 +175,14 @@ locally without conflicts (commit `461a44f5`).
 
 ## 7. New baseline: what changed in default outputs
 
-| Change | Affects | Reproduce old behaviour |
-| --- | --- | --- |
-| Exact Zoeppritz (23 Dec, other session) | all seismic | `zoeppritz_form: "legacy"` |
-| Noise angle weights in radians | noisy seismic | `legacy_noise_angle_weights: true` |
-| Noise level measured below the seabed (about 1.5× less noise) | noisy seismic, gathers | `legacy_noise_seabed: true` |
-| Stack files hold their labelled angle (QC volumes on) | seismic file contents, full stacks, RMO | none (older commit) |
-
-Geology, horizons, closures and labels are unchanged. Regenerate training data
-once on this branch and treat it as the new baseline; mixing old and new data
-mixes different noise levels and, for QC-on runs, mislabelled angles.
+See the table in [new-baseline-validation.md](new-baseline-validation.md#changes-to-default-outputs).
+Seismic volumes and the vertical axis of every volume and label changed;
+regenerate training data once on this branch and do not mix it with older data.
 
 ## 8. What to do next
 
-1. Push: `git push origin feat/public-rpm-ava-recipes master`, then merge PR #2
-   (pushing `master` also closes PR #1 as merged).
-2. Regenerate the training data you rely on (section 7).
-3. Decide on the open physics items, most important first: depth-to-time (A),
-   then water shear velocity (B) and post-critical phase (C).
+1. Review and merge PR #2 (`feat/public-rpm-ava-recipes`; pushed with all of the above).
+2. Regenerate training data on this branch; crop each cube at
+   `seismic/model_bottom_twt_ms.zarr` (min) or deepen the depth model.
+3. Re-run `scripts/validate_baseline.py` after changing seismic code.
 4. Regenerate `uv.lock` with a current `uv`.

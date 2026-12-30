@@ -143,13 +143,16 @@ Notes:
   functions (a bug from the original code). Set `legacy_noise_angle_weights: true` to reproduce
   them; only the noisy seismic volumes differ.
 - The noise level is set from the reflectivity below the seabed. Runs made before 30 Dec 2026
-  measured it from higher up, including the strong seabed reflection, and got about 1.5x more
-  noise than configured; `legacy_noise_seabed: true` reproduces them.
+  measured it from higher up, including the strong seabed reflection, and got more noise than
+  configured (1.2–3.6 dB, model dependent); `legacy_noise_seabed: true` reproduces them.
 - With `model_qc_volumes`, runs made before 30 Dec 2026 wrote the wrong angle under each stack
   file name (the 7/15/24 degree files held 0/7/15 degrees). Fixed; regenerate such data.
-- Known physics limits (the vertical axis is depth used as time, seawater has shear velocity,
-  post-critical phase is dropped, "normalized" volumes are histogram-equalised): see
-  [docs/session-2026-12-30-handoff.md](docs/session-2026-12-30-handoff.md).
+- **Seismic and labels are in two-way time** (since 30 Dec 2026). Geology and rock properties are
+  built in depth (`digi` m per sample) and converted with the P-velocity; outputs have `digi` ms
+  per sample. Where the average velocity exceeds 2000 m/s the deepest time samples lie below the
+  model base (`seismic/model_bottom_twt_ms.zarr`). Everything that changed in default outputs,
+  the `legacy_*` switches that reproduce older runs, and the validation:
+  [docs/new-baseline-validation.md](docs/new-baseline-validation.md).
 - The dashboard's geometry preview is a small cube drawn with the run's seed. It shows what the
   settings produce, but the full-size run is a different realization in detail.
 
@@ -198,7 +201,13 @@ An example user-parameter json format file is provided in the config folder, and
 | multiprocess_bp            | Use multiprocessing to speed up the bandpass operations                                                                                                                                                 |
 | angle_gathers              | Opt-in pre-stack angle gathers: `{"enabled": true, "angle_min": 5, "angle_max": 45, "angle_step": 2}` (degrees, 0–60, at most 61 angles)                                                                 |
 | legacy_noise_angle_weights | `true` reproduces stack noise from runs made before the degree/radian fix (default `false`)                                                                                                             |
-| legacy_noise_seabed        | `true` reproduces the noise level of runs made before the seabed fix (about 1.5x more noise; default `false`)                                                                                      |
+| legacy_noise_seabed        | `true` reproduces the noise level of runs made before the seabed fix (more noise, 1.2–3.6 dB; default `false`)                                                                                      |
+| legacy_depth_as_time       | `true` uses depth samples as time samples (no depth-to-time conversion) |
+| legacy_water_shear         | `true` gives seawater a shear velocity of 1000 m/s |
+| legacy_postcritical_real_part | `true` keeps only the real part of post-critical reflection coefficients |
+| legacy_histogram_normalization | `true` histogram-equalises the `*_normalized` volumes (not amplitude preserving) |
+| legacy_partial_voxel_lithology | `true` counts the first partial-voxel lithology contribution twice |
+| legacy_augmentation_seabed | `true` places the augmentation seabed 4x too shallow |
 
 ### Rock properties
 

@@ -224,7 +224,9 @@ class SeismicVolume(Geomodel):
     def apply_augmentations(self, data, name="cumsum"):
         # faulted_depth_maps is already in samples (tz_stretch wants samples);
         # runs before this fix divided by digi again (seabed 4x too shallow).
-        seabed = self.faults.faulted_depth_maps[..., 0]
+        seabed = self.horizon_samples()[..., 0]
+        if getattr(self.cfg, "legacy_augmentation_seabed", False):
+            seabed = seabed / self.cfg.digi  # before 23 Dec 2026: samples divided by digi again (4x too shallow)
         augmented_data, augmented_labels = self.augment_data_and_labels(data, seabed)
         for i, ang in enumerate(self.cfg.incident_angles):
             data = augmented_data[i, ...]
@@ -268,9 +270,17 @@ class SeismicVolume(Geomodel):
             print(
                 f"Generating 3D Rock Properties Rho, Vp and Vs using depth trends for project {self.cfg.project}"
             )
+        # Depth-to-time conversion of everything the seismic step produces
+        # (legacy_depth_as_time: depth samples are used as time samples, as before).
+        self.d2t = None
+        if not getattr(self.cfg, "legacy_depth_as_time", False):
+            from datagenerator.depth_to_time import DepthToTime
+
+            self.d2t = DepthToTime(self.vp[:], self.cfg.digi, self.cfg.digi)
+            self.cfg.vertical_domain = "twt"
         # Calculate Raw RFC from rho, vp, vs using Zoeppritz & write to HdF
         self.create_rfc_volumes()
-        self.add_weighted_noise(self.faults.faulted_depth_maps)
+        self.add_weighted_noise(self.horizon_samples())
         self.build_angle_gathers()
         if hasattr(self.cfg, "wavelets"):
             self.bandlimit_volumes_wavelets(n_wavelets=1)
@@ -313,7 +323,6 @@ class SeismicVolume(Geomodel):
         rho = np.ascontiguousarray(self.rho[:], dtype=np.float32)
         noise_0 = np.asarray(self.noise_0deg[:])
         noise_45 = np.asarray(self.noise_45deg[:])
-        exact = getattr(self.cfg, "zoeppritz_form", "exact") == "exact"
 
         seismic_dir = os.path.join(self.cfg.work_subfolder, "seismic")
         os.makedirs(seismic_dir, exist_ok=True)
@@ -330,12 +339,15 @@ class SeismicVolume(Geomodel):
             "sn_db": float(self.cfg.sn_db),
             "lateral_filter_size": int(self.cfg.lateral_filter_size),
             "zoeppritz_form": getattr(self.cfg, "zoeppritz_form", "exact"),
+            "vertical_domain": getattr(self.cfg, "vertical_domain", "depth"),
         }
         gather = create_angle_gather_store(path, angles, self.rfc_raw.shape[1:], attrs=attrs)
         stds = []
         for n, angle in enumerate(angles):
             out = np.zeros((1, *self.rfc_raw.shape[1:]), dtype=np.float32)
-            _numba_compute_rfc(vp, vs, rho, (angle,), out, exact=exact)
+            out = self._reflectivity(vp, vs, rho, (angle,), out)
+            if self.d2t is not None:
+                out = self.d2t.reflectivity_to_time(out)
             w_near, w_far = hilterman_noise_weights(angle, legacy=getattr(self.cfg, "legacy_noise_angle_weights", False))
             noise = noise_0 * w_near + noise_45 * w_far
             out[0] += (noise * (self.noise_data_std / noise.std()) / self.noise_std_ratio).astype(np.float32)
@@ -361,6 +373,34 @@ class SeismicVolume(Geomodel):
         final = np.asarray(final_data)
         order = [float(a) for a in self.cfg.incident_angles]
         return final[[order.index(float(self.angles[i])) for i in idx]]
+
+    def horizon_samples(self):
+        """Horizon maps in samples of the seismic axis (TWT samples unless legacy_depth_as_time)."""
+        maps = self.faults.faulted_depth_maps[:]
+        d2t = getattr(self, "d2t", None)
+        return maps if d2t is None else d2t.depth_samples_to_time(maps)
+
+    def to_seismic_axis(self, vol):
+        """A cell volume (labels) on the seismic axis: resampled to TWT unless legacy_depth_as_time."""
+        d2t = getattr(self, "d2t", None)
+        vol = np.asarray(vol)
+        return vol if d2t is None or vol.shape != d2t.shape else d2t.volume_to_time(vol)
+
+    def _reflectivity(self, vp, vs, rho, angles, out):
+        """Zoeppritz PP reflectivity into ``out``, with the phase of post-critical coefficients kept.
+
+        Past a critical angle the coefficient is complex; ``fold_postcritical_phase``
+        turns its imaginary part into the quadrature (90 degree phase-rotated)
+        response, so the band-limited trace equals the true phase-shifted reflection.
+        ``legacy_postcritical_real_part`` keeps only the real part, as before.
+        """
+        exact = getattr(self.cfg, "zoeppritz_form", "exact") == "exact"
+        if getattr(self.cfg, "legacy_postcritical_real_part", False):
+            _numba_compute_rfc(vp, vs, rho, angles, out, exact=exact)
+            return out
+        imag = np.zeros_like(out)
+        _numba_compute_rfc(vp, vs, rho, angles, out, exact=exact, out_imag=imag)
+        return fold_postcritical_phase(out, imag)
 
     def write_ava_label_volumes(self, final_data):
         """Write measured AVA labels and AVA semantics (opt-in ``ava_labels``).
@@ -391,12 +431,13 @@ class SeismicVolume(Geomodel):
         idx = [i for i, a in enumerate(self.angles) if float(a) in user]
         angles = [int(self.angles[i]) if float(self.angles[i]).is_integer() else float(self.angles[i])
                   for i in idx]
-        depth_samples = np.asarray(self.faults.faulted_depth_maps, dtype=np.float64)
+        depth_samples = np.asarray(self.horizon_samples(), dtype=np.float64)  # on the seismic axis
         common = {
             "angles_deg": angles,
             "near_angle_deg": angles[0],
             "far_angle_deg": angles[-1],
             "sample_rate_ms": self.cfg.digi,
+            "vertical_domain": getattr(self.cfg, "vertical_domain", "depth"),
         }
         label_attrs = {
             "encoding": AVA_LABEL_ENCODING,
@@ -431,7 +472,7 @@ class SeismicVolume(Geomodel):
             measured[tag] = labels
 
         interface_top, _, _, validity_body = build_baseline_ava_semantic_labels(
-            self.traps.oil_closures[:], self.traps.gas_closures[:]
+            self.to_seismic_axis(self.traps.oil_closures[:]), self.to_seismic_axis(self.traps.gas_closures[:])
         )
         volumes["interface_top"] = (
             interface_top, "label",
@@ -445,6 +486,8 @@ class SeismicVolume(Geomodel):
         targets = getattr(self, "ava_targets", None)
         if targets is not None:
             from datagenerator.ava import AVA_V0_MECHANISM_CODES
+
+            targets = {k: (self.to_seismic_axis(v) if np.ndim(v) == 3 else v) for k, v in targets.items()}
 
             target_attrs = {"encoding": AVA_LABEL_ENCODING, "source": "ava_control recipe assignment"}
             volumes["ava_target_body"] = (
@@ -536,9 +579,10 @@ class SeismicVolume(Geomodel):
                 os.path.join(seismic_dir, f"{fname}_{self.cfg.date_stamp}.zarr"),
                 name="amplitude",
                 dims=dims,
-                attrs={"angle_deg": ang, "sample_rate_ms": self.cfg.digi},
+                attrs={"angle_deg": ang, "sample_rate_ms": self.cfg.digi,
+                       "vertical_domain": getattr(self.cfg, "vertical_domain", "depth")},
             )
-        normed_data = normalize_seismic(scaled_data)
+        normed_data = normalise_stacks(scaled_data, legacy=getattr(self.cfg, "legacy_histogram_normalization", False))
         for i, ang in enumerate(self.cfg.incident_angles):
             data = normed_data[i, ...]
             fname = f"{name}_{ang}_degrees_normalized"
@@ -547,7 +591,8 @@ class SeismicVolume(Geomodel):
                 os.path.join(seismic_dir, f"{fname}_{self.cfg.date_stamp}.zarr"),
                 name="amplitude",
                 dims=dims,
-                attrs={"angle_deg": ang, "sample_rate_ms": self.cfg.digi},
+                attrs={"angle_deg": ang, "sample_rate_ms": self.cfg.digi,
+                       "vertical_domain": getattr(self.cfg, "vertical_domain", "depth")},
             )
         return normed_data
 
@@ -577,11 +622,12 @@ class SeismicVolume(Geomodel):
         n_ang = len(self.angles)
         il, xl, z = _rho.shape
         out = np.zeros((n_ang, il, xl, z - 1), dtype=np.float32)
-        _numba_compute_rfc(
-            _vp, _vs, _rho, self.angles, out,
-            exact=getattr(self.cfg, "zoeppritz_form", "exact") == "exact",
-        )
+        out = self._reflectivity(_vp, _vs, _rho, self.angles, out)
         del _rho, _vp, _vs
+        # Closure statistics pair depth-domain closures with depth-domain reflectivity.
+        self.traps.write_closure_info_to_log(out[self.stack_idx])
+        if getattr(self, "d2t", None) is not None:
+            out = self.d2t.reflectivity_to_time(out)
 
         self.rfc_raw[:] = out
 
@@ -758,7 +804,7 @@ class SeismicVolume(Geomodel):
     def augment_data_and_labels(self, normalised_seismic, seabed):
         from datagenerator.Augmentation import tz_stretch, uniform_stretch
 
-        hc_labels = self.cfg.model_store["hc_labels"][:]
+        hc_labels = self.to_seismic_axis(self.cfg.model_store["hc_labels"][:])
         data, labels = tz_stretch(
             normalised_seismic,
             hc_labels[..., : self.cfg.cube_shape[2] + self.cfg.pad_samples - 1],
@@ -1430,7 +1476,8 @@ class SeismicVolume(Geomodel):
         i, j, k = np.where(lith < 0.0)
         properties.rho[i, j, k] = 1.028
         properties.vp[i, j, k] = 1500.0
-        properties.vs[i, j, k] = 1000.0
+        # Water carries no shear waves. legacy_water_shear reproduces the original 1000 m/s.
+        properties.vs[i, j, k] = 1000.0 if getattr(self.cfg, "legacy_water_shear", False) else 0.0
         return properties
 
     def get_delta_z_layer(self, z, half_range, z_cells):
@@ -1865,6 +1912,50 @@ class RFC:
             return np.radians(self.theta).astype(complex)
 
 
+def fold_postcritical_phase(real, imag, batch=4096):
+    """Real reflectivity series whose band-limited response equals the complex one.
+
+    A coefficient ``R = a + ib`` rotates the phase of the reflected wavelet:
+    with this kernel's branch choice (evanescent waves decay for the ``e^{+i w t}``
+    time convention, NumPy's), positive frequencies are multiplied by ``R``, so
+    the reflection is ``a w(t) - b H[w](t)`` with ``H`` the Hilbert transform
+    (``imag(scipy.signal.hilbert)``). The transform commutes with any later
+    zero-phase filter, so it is applied to the reflectivity: ``a - H[b]``.
+    Only traces with a non-zero imaginary part are touched (zero-padded FFT,
+    no wrap-around); without post-critical coefficients ``real`` is returned unchanged.
+    """
+    from scipy.signal import hilbert
+
+    if not np.any(imag):
+        return real
+    nz = real.shape[-1]
+    nfft = 1 << int(np.ceil(np.log2(2 * nz)))
+    flat_r = real.reshape(-1, nz)
+    flat_i = imag.reshape(-1, nz)
+    rows = np.flatnonzero(np.any(flat_i != 0, axis=1))
+    for start in range(0, rows.size, batch):
+        sel = rows[start:start + batch]
+        quad = np.imag(hilbert(flat_i[sel].astype(np.float64), N=nfft, axis=-1))[:, :nz]
+        flat_r[sel] = (flat_r[sel] - quad).astype(real.dtype)
+    return real
+
+
+def normalise_stacks(data, legacy=False):
+    """Scale all angle stacks to zero mean and unit standard deviation with one shared factor.
+
+    One linear map for every angle keeps amplitude ratios, so intercept and
+    gradient survive normalisation. ``legacy=True`` applies the original
+    histogram equalisation to a standard normal distribution: one shared but
+    nonlinear map that changes amplitude ratios (e.g. 1:2:4 -> 1:1.94:3.38).
+    """
+    if legacy:
+        return normalize_seismic(data)
+    data = np.asarray(data, dtype=np.float64)
+    centred = data - data.mean()
+    std = centred.std()
+    return (centred / std if std > 0 else centred).astype(np.float32)
+
+
 def noise_mask_top(seabed_samples, digi, legacy=False):
     """First sample (per trace) used to measure the reflectivity level that sets the noise.
 
@@ -1875,7 +1966,8 @@ def noise_mask_top(seabed_samples, digi, legacy=False):
     ``wb_plus_15samples``, but with the depth maps in samples it is about 0.21 x
     the seabed sample at digi = 4). That window includes the seabed reflection
     (|r| ~ 0.4, ~70x typical sub-seabed reflectivity), which inflated the measured
-    level about 1.5x, so legacy noise is ~1.5x stronger than the configured S/N.
+    level, so legacy noise is stronger than the configured S/N (1.2-3.6 dB in the
+    models tested; it depends on how strong the sub-seabed reflectivity is).
     """
     seabed_samples = np.asarray(seabed_samples, dtype=float)
     return seabed_samples / (digi + 15) * digi if legacy else seabed_samples

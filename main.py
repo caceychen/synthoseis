@@ -89,7 +89,28 @@ def build_model(user_json: str, run_id, test_mode: int = None, rpm_factors=None,
     seismic.build_seismic_volumes()
     seismic.join_gather_write()
 
-    closures.write_closure_info_to_log(seismic.rfc_raw[:][seismic.stack_idx])
+    if seismic.d2t is not None:
+        # Labels and geology written before the seismic step are still on the depth axis.
+        from datagenerator.depth_to_time import convert_stores_to_time
+
+        conversion = convert_stores_to_time(p.work_subfolder, seismic.d2t)
+        write_volume_to_zarr(
+            seismic.horizon_samples(), os.path.join(p.work_subfolder, "horizons", "twt_maps.zarr"),
+            name="twt_samples", dims=("inline", "crossline", "horizon"),
+            attrs={"vertical_domain": "twt", "sample_rate_ms": p.digi, "units": "samples of sample_rate_ms"},
+        )
+        write_volume_to_zarr(
+            seismic.d2t.bottom_twt_ms, os.path.join(p.work_subfolder, "seismic", "model_bottom_twt_ms.zarr"),
+            name="twt_ms", dims=("inline", "crossline"),
+            attrs={"vertical_domain": "twt",
+                   "description": "TWT of the base of the depth model; deeper time samples hold no geology"},
+        )
+        p.write_to_logfile(
+            f"depth-to-time: {len(conversion['converted'])} stores converted, "
+            f"left in depth: {conversion['left_in_depth']}",
+            mainkey="model_parameters", subkey="model_bottom_twt_ms_min",
+            val=float(seismic.d2t.bottom_twt_ms.min()),
+        )
 
     elapsed_time = datetime.datetime.now() - p.start_time
     print("\n\n\n...elapsed time is {}".format(elapsed_time))

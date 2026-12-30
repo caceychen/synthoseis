@@ -95,6 +95,13 @@ class SimulationConfig(BaseModel):
     legacy_noise_angle_weights: bool = False
     #: True reproduces the noise level from before the seabed-mask fix.
     legacy_noise_seabed: bool = False
+    #: Each True restores behaviour from before the 30 Dec 2026 physics fixes.
+    legacy_partial_voxel_lithology: bool = False
+    legacy_histogram_normalization: bool = False
+    legacy_water_shear: bool = False
+    legacy_postcritical_real_part: bool = False
+    legacy_depth_as_time: bool = False
+    legacy_augmentation_seabed: bool = False
     ava_control: dict | None = None
     physical_rpm: dict | None = None
 

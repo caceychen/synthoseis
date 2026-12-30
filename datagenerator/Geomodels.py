@@ -493,4 +493,6 @@ class Geomodel:
         dims = ("inline", "crossline", "time") if data.ndim == 3 else tuple(
             f"dim{i}" for i in range(data.ndim)
         )
-        write_volume_to_zarr(data, zarr_path, name="data", dims=dims)
+        # "twt" once the seismic step has converted the model to two-way time
+        attrs = {"vertical_domain": getattr(self.cfg, "vertical_domain", "depth")}
+        write_volume_to_zarr(data, zarr_path, name="data", dims=dims, attrs=attrs)

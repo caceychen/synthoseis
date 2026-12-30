@@ -158,9 +158,10 @@ def _fake_seismic(tmp_path, flag, angles=(7, 15, 24), shape=(4, 3, 21)):
     il, xl, nz = shape
     s = SeismicVolume.__new__(SeismicVolume)
     s.cfg = SimpleNamespace(ava_labels=flag, digi=4, work_subfolder=str(tmp_path / "run"),
-                            model_qc_volumes=False, verbose=False,
+                            model_qc_volumes=False, verbose=False, legacy_depth_as_time=True,
                             incident_angles=tuple(a for a in angles if a not in (0, 45)))
     s.angles = tuple(angles)
+    s.stack_idx = [s.angles.index(a) for a in s.cfg.incident_angles]
     s.rfc_raw = rng.normal(size=(len(angles), il, xl, nz - 1)).astype(np.float32)
     depth = np.zeros((il, xl, 3))
     depth[..., 0] = 8.0

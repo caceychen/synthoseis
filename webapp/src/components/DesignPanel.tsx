@@ -43,7 +43,7 @@ import { WedgeChart } from "./WedgePreview";
 import GeometryPreview from "./GeometryPreview";
 import { BandpassChart, GatherChart } from "./SeismicCharts";
 import { geometryFromConfig, loadConfigDraft, saveConfigDraft } from "./configDraft";
-import { DEFAULT_CONFIG, RESULTS, gatherAngles, getPath, newSeed, setPath } from "./resultInputs";
+import { DEFAULT_CONFIG, LEGACY_SWITCHES, RESULTS, gatherAngles, getPath, newSeed, setPath } from "./resultInputs";
 import type { ResultDefinition, ResultId } from "./resultInputs";
 
 type Fluid = "gas" | "oil" | "brine";
@@ -661,20 +661,19 @@ export default function DesignPanel({ onNavigate }: { onNavigate?: (hash: string
                   options={[{ value: "exact", label: "exact (Aki & Richards)" }, { value: "legacy", label: "legacy (reproduces earlier runs)" }]}
                 />
               </FormGroup>
-              <Switch
-                label="Legacy noise angle weights (reproduces runs made before the radians fix)"
-                checked={!!config.legacy_noise_angle_weights}
-                onChange={(e) => update("legacy_noise_angle_weights", (e.target as HTMLInputElement).checked)}
-              />
-              <Switch
-                label="Legacy noise level (measured partly in the water column, as before the fix)"
-                checked={!!config.legacy_noise_seabed}
-                onChange={(e) => update("legacy_noise_seabed", (e.target as HTMLInputElement).checked)}
-              />
               <Switch label="Parallel bandpass" checked={config.multiprocess_bp} onChange={(e) => update("multiprocess_bp", (e.target as HTMLInputElement).checked)} />
               <Switch label="Keep working arrays in memory" checked={config.model_store_in_memory} onChange={(e) => update("model_store_in_memory", (e.target as HTMLInputElement).checked)} />
               <Switch label="Delete intermediate files" checked={config.cleanup_intermediates} onChange={(e) => update("cleanup_intermediates", (e.target as HTMLInputElement).checked)} />
               <Switch label="Verbose log" checked={config.verbose} onChange={(e) => update("verbose", (e.target as HTMLInputElement).checked)} />
+            </Inputs>
+            <h5 className="bp5-heading" style={{ marginTop: 12 }}>Reproduce runs made before 30 Dec 2026</h5>
+            <p style={{ fontSize: 12, color: "#a7b6c2", marginTop: 0 }}>
+              Each switch restores one old behaviour. All on (with Zoeppritz form &quot;legacy&quot;) reproduces older runs byte for byte.
+            </p>
+            <Inputs>
+              {LEGACY_SWITCHES.map(({ key, label }) => (
+                <Switch key={key} label={label} checked={!!config[key]} onChange={(e) => update(key, (e.target as HTMLInputElement).checked)} />
+              ))}
             </Inputs>
           </div>
         </Collapse>

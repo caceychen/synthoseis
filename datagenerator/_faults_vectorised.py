@@ -22,14 +22,18 @@ def fill_layer_partial_voxels(
     ng_map: np.ndarray,
     facies_value: float,
     facies_above: float,
+    legacy_double_first: bool = False,
 ) -> None:
     """Fill one layer with fractional-voxel weights (``cfg.partial_voxels``).
 
     Negative depth indices clip to 0, so several k can hit the same voxel.
     The loop accumulated those writes in ascending k order, and so does
-    ``np.add.at``. Legacy quirk kept for parity: the loop's first write into a
-    water voxel (-1) stored the value and then added it again (2x), because the
-    ``!= -1`` add ran after the ``== -1`` assignment.
+    ``np.add.at``. The original loop's first write into a water voxel (-1) stored
+    the value and then added it again (2x), because the ``!= -1`` add ran after
+    the ``== -1`` assignment: a voxel 25 % filled with sand got lithology 0.5
+    while its net-to-gross was 0.25. ``legacy_double_first=True`` reproduces that
+    (config ``legacy_partial_voxel_lithology``); by default each contribution
+    counts once.
     """
     n_k = thickness_map_max + 1
     if n_k <= 0:
@@ -61,7 +65,9 @@ def fill_layer_partial_voxels(
     )
     first_idx = (il[first], jl[first], zi[first])
     water = work_cube_lith[first_idx] == -1.0
-    work_cube_lith[tuple(a[water] for a in first_idx)] = lith_values[first][water]
+    work_cube_lith[tuple(a[water] for a in first_idx)] = (
+        lith_values[first][water] if legacy_double_first else 0.0
+    )
     np.add.at(work_cube_lith, idx, lith_values)
     np.add.at(work_cube_sealed, idx, (1 - facies_above) * frac)
     np.add.at(work_cube_depth, idx, tvdml_map[il, jl] * frac)

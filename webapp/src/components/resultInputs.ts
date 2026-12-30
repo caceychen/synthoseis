@@ -31,6 +31,7 @@ export const RESULTS: Record<ResultId, ResultDefinition> = {
       "cube_shape", "digi", "infill_factor", "initial_layer_stdev", "thickness_min", "thickness_max",
       "seabed_min_depth", "dip_factor_max", "min_number_faults", "max_number_faults", "fault_count_from_config",
       "sand_layer_thickness", "sand_layer_fraction", "include_salt", "basin_floor_fans",
+      "legacy_partial_voxel_lithology", "legacy_depth_as_time",
     ],
     realised: [
       /^initial_layer_stdev$/, /^number_layers$/, /^number_faults$/, /^fault_mode$/, /^seabed_(min|mean|max)$/,
@@ -54,7 +55,7 @@ export const RESULTS: Record<ResultId, ResultDefinition> = {
     id: "rock",
     title: "Rock properties",
     outputs: ["seismic/qc_volume_vp|vs|rho (when QC volumes are on)"],
-    inputs: ["project", "partial_voxels", "variable_shale_ng"],
+    inputs: ["project", "partial_voxels", "variable_shale_ng", "legacy_water_shear"],
     realised: [/^(layershiftsamples|RPshiftsamples)$/, /^(shale|sand)(rho|vp|vs)_factor$/],
     builtFrom: ["geology", "traps"],
   },
@@ -64,7 +65,9 @@ export const RESULTS: Record<ResultId, ResultDefinition> = {
     outputs: ["seismic/seismicCubes_RFC_<angle>_degrees*.zarr", "seismic/seismicCubes_cumsum_<angle>_degrees*.zarr"],
     inputs: [
       "incident_angles", "bandwidth_low", "bandwidth_high", "bandwidth_ord", "signal_to_noise_ratio_db",
-      "zoeppritz_form", "legacy_noise_angle_weights", "legacy_noise_seabed",
+      "zoeppritz_form", "legacy_noise_angle_weights", "legacy_noise_seabed", "legacy_water_shear",
+      "legacy_postcritical_real_part", "legacy_histogram_normalization", "legacy_depth_as_time",
+      "legacy_augmentation_seabed",
     ],
     realised: [
       /^bandpass_bandlimit_(low|high)$/, /^sn_db$/, /^lateral_filter_size$/, /^(near|mid|far)factor$/,
@@ -77,12 +80,25 @@ export const RESULTS: Record<ResultId, ResultDefinition> = {
     outputs: ["seismic/angle_gather_<stamp>.zarr"],
     inputs: [
       "angle_gathers", "bandwidth_low", "bandwidth_high", "bandwidth_ord", "signal_to_noise_ratio_db", "zoeppritz_form",
-      "legacy_noise_angle_weights", "legacy_noise_seabed",
+      "legacy_noise_angle_weights", "legacy_noise_seabed", "legacy_water_shear", "legacy_postcritical_real_part",
+      "legacy_depth_as_time",
     ],
     realised: [/^angle_gather_angles$/, /^bandpass_bandlimit_(low|high)$/, /^sn_db$/, /^lateral_filter_size$/],
     builtFrom: ["rock"],
   },
 };
+
+/** Switches that reproduce runs made before the 30 Dec 2026 fixes (docs/new-baseline-validation.md). */
+export const LEGACY_SWITCHES: Array<{ key: keyof SimulationConfig; label: string }> = [
+  { key: "legacy_depth_as_time", label: "Depth samples used as time samples (no depth-to-time conversion)" },
+  { key: "legacy_noise_angle_weights", label: "Noise angle weights with the angle in degrees" },
+  { key: "legacy_noise_seabed", label: "Noise level measured partly above the seabed" },
+  { key: "legacy_water_shear", label: "Seawater with shear velocity 1000 m/s" },
+  { key: "legacy_postcritical_real_part", label: "Post-critical reflections without their phase" },
+  { key: "legacy_histogram_normalization", label: "Histogram-equalised normalized volumes" },
+  { key: "legacy_partial_voxel_lithology", label: "Partial-voxel lithology counted twice" },
+  { key: "legacy_augmentation_seabed", label: "Augmentation seabed 4x too shallow" },
+];
 
 export const DEFAULT_CONFIG: SimulationConfig = {
   project: "example",
@@ -128,6 +144,12 @@ export const DEFAULT_CONFIG: SimulationConfig = {
   angle_gathers: { enabled: false, angle_min: 5, angle_max: 45, angle_step: 2 },
   legacy_noise_angle_weights: false,
   legacy_noise_seabed: false,
+  legacy_partial_voxel_lithology: false,
+  legacy_histogram_normalization: false,
+  legacy_water_shear: false,
+  legacy_postcritical_real_part: false,
+  legacy_depth_as_time: false,
+  legacy_augmentation_seabed: false,
 };
 
 /** Value at a dotted path (`"sand_layer_fraction.max"`, `"bandwidth_low.0"`). */

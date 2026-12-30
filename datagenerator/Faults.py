@@ -357,6 +357,7 @@ class Faults(Horizons, Geomodel):
                     ng_map,
                     facies[i],
                     facies[i - 1],
+                    legacy_double_first=getattr(self.cfg, "legacy_partial_voxel_lithology", False),
                 )
             else:
                 fill_layer_whole_voxels(

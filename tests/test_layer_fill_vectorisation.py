@@ -126,7 +126,8 @@ def _ref_partial_fill(cubes, cur, prev, tmi, thick, tmax, tvdml, ng, fi, fa):
 
 
 def _vec_partial_fill(cubes, cur, prev, tmi, thick, tmax, tvdml, ng, fi, fa):
-    fill_layer_partial_voxels(*cubes, cur, prev, tmi, tmax, tvdml, ng, fi, fa)
+    # The reference is the original loop, which counted a voxel's first contribution twice.
+    fill_layer_partial_voxels(*cubes, cur, prev, tmi, tmax, tvdml, ng, fi, fa, legacy_double_first=True)
 
 
 def _make_whole(max_idx, vectorised):
@@ -234,3 +235,21 @@ def test_stamp_closure_slab_no_closure():
     top = np.full((3, 3), 5.0)
     assert stamp_closure_slab(seg, vcc, top, top.copy(), 0) is False
     assert not seg.any() and not vcc.any()
+
+
+def test_partial_voxel_first_contribution_counts_once():
+    """A voxel 25 % filled with sand gets lithology 0.25, the same as its net-to-gross."""
+    shape = (1, 1, 4)
+    lith = np.full(shape, -1.0, dtype="float32")
+    sealed, depth, n2g = (np.zeros(shape, dtype="float32") for _ in range(3))
+    cur = np.array([[1.75]], dtype="float32")  # layer top 0.75 into voxel 1
+    prev = np.array([[2.0]], dtype="float32")  # layer base at voxel 2
+    tmi = np.array([[1]])
+    ones = np.ones((1, 1), dtype="float32")
+    fill_layer_partial_voxels(lith, sealed, depth, n2g, cur, prev, tmi, 1, ones, ones, 1.0, 0.0)
+    assert lith[0, 0, 1] == pytest.approx(0.25)
+    assert n2g[0, 0, 1] == pytest.approx(0.25)
+    legacy = np.full(shape, -1.0, dtype="float32")
+    fill_layer_partial_voxels(legacy, sealed * 0, depth * 0, n2g * 0, cur, prev, tmi, 1, ones, ones, 1.0, 0.0,
+                              legacy_double_first=True)
+    assert legacy[0, 0, 1] == pytest.approx(0.5)

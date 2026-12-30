@@ -107,7 +107,7 @@ export function GeometrySectionChart({ result }: { result: GeometryResult }) {
         },
         legend: { orientation: "h", y: -0.14 },
         xaxis: { ...AXIS_STYLE, title: { text: `${section.x_axis} (trace no.)` } },
-        yaxis: { ...AXIS_STYLE, title: { text: "Time (ms)" }, autorange: "reversed" },
+        yaxis: { ...AXIS_STYLE, title: { text: "Depth (m); the run converts to two-way time" }, autorange: "reversed" },
       } as Partial<Plotly.Layout>}
       useResizeHandler
       style={{ width: "100%", height: 460 }}

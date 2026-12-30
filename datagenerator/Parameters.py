@@ -19,6 +19,17 @@ dir_name = os.path.dirname(__file__)
 CONFIG_PATH = os.path.abspath(os.path.join(dir_name, "../config/config_ht.json"))
 
 
+#: Config switches that restore pre-30-Dec-2026 behaviour (see docs/new-baseline-validation.md).
+LEGACY_PHYSICS_FLAGS = (
+    "legacy_partial_voxel_lithology",  # first partial-voxel contribution counted twice
+    "legacy_histogram_normalization",  # "normalized" volumes histogram-equalised (not amplitude preserving)
+    "legacy_water_shear",  # seawater Vs = 1000 m/s instead of 0
+    "legacy_postcritical_real_part",  # keep only the real part of post-critical reflection coefficients
+    "legacy_depth_as_time",  # depth samples used as time samples (no depth-to-time conversion)
+    "legacy_augmentation_seabed",  # augmentation seabed divided by digi a second time (4x too shallow)
+)
+
+
 def validate_fault_count_config(min_faults, max_faults) -> None:
     """Validate ``min_number_faults``/``max_number_faults`` for opt-in use.
 
@@ -781,10 +792,16 @@ class Parameters:
         # The noise level is set from the reflectivity below the seabed. True
         # reproduces runs made before the fix, which measured from about a fifth of
         # the seabed depth: that included the strong seabed reflection, so the noise
-        # was about 1.5x too strong (S/N about 3.6 dB below the configured value).
+        # was too strong (S/N 1.2-3.6 dB below the configured value in the models tested).
         self.legacy_noise_seabed = d.get("legacy_noise_seabed", False)
         if not isinstance(self.legacy_noise_seabed, bool):
             raise ValueError(f"legacy_noise_seabed must be true or false, got {self.legacy_noise_seabed!r}")
+        # Physics fixes of 30 Dec 2026; each True reproduces runs made before it.
+        for flag in LEGACY_PHYSICS_FLAGS:
+            value = d.get(flag, False)
+            if not isinstance(value, bool):
+                raise ValueError(f"{flag} must be true or false, got {value!r}")
+            setattr(self, flag, value)
         # Opt-in (default off): pre-stack angle gathers written to
         # seismic/angle_gather_<stamp>.zarr. Draws no random numbers.
         from datagenerator.angle_gathers import parse_angle_gathers

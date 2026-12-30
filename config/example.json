@@ -46,6 +46,12 @@
   "zoeppritz_form": "exact",
   "legacy_noise_angle_weights": false,
   "legacy_noise_seabed": false,
+  "legacy_partial_voxel_lithology": false,
+  "legacy_histogram_normalization": false,
+  "legacy_water_shear": false,
+  "legacy_postcritical_real_part": false,
+  "legacy_depth_as_time": false,
+  "legacy_augmentation_seabed": false,
   "angle_gathers": {
     "enabled": false,
     "angle_min": 5,
