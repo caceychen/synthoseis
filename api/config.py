@@ -93,6 +93,8 @@ class SimulationConfig(BaseModel):
     angle_gathers: AngleGathers | None = None
     #: True reproduces stack noise from before the degree/radian fix.
     legacy_noise_angle_weights: bool = False
+    #: True reproduces the noise level from before the seabed-mask fix.
+    legacy_noise_seabed: bool = False
     ava_control: dict | None = None
     physical_rpm: dict | None = None
 

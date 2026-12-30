@@ -142,6 +142,14 @@ Notes:
   angles get similar noise. Runs made before 30 Dec 2026 used the angle in degrees in these
   functions (a bug from the original code). Set `legacy_noise_angle_weights: true` to reproduce
   them; only the noisy seismic volumes differ.
+- The noise level is set from the reflectivity below the seabed. Runs made before 30 Dec 2026
+  measured it from higher up, including the strong seabed reflection, and got about 1.5x more
+  noise than configured; `legacy_noise_seabed: true` reproduces them.
+- With `model_qc_volumes`, runs made before 30 Dec 2026 wrote the wrong angle under each stack
+  file name (the 7/15/24 degree files held 0/7/15 degrees). Fixed; regenerate such data.
+- Known physics limits (the vertical axis is depth used as time, seawater has shear velocity,
+  post-critical phase is dropped, "normalized" volumes are histogram-equalised): see
+  [docs/session-2026-12-30-handoff.md](docs/session-2026-12-30-handoff.md).
 - The dashboard's geometry preview is a small cube drawn with the run's seed. It shows what the
   settings produce, but the full-size run is a different realization in detail.
 
@@ -190,6 +198,7 @@ An example user-parameter json format file is provided in the config folder, and
 | multiprocess_bp            | Use multiprocessing to speed up the bandpass operations                                                                                                                                                 |
 | angle_gathers              | Opt-in pre-stack angle gathers: `{"enabled": true, "angle_min": 5, "angle_max": 45, "angle_step": 2}` (degrees, 0–60, at most 61 angles)                                                                 |
 | legacy_noise_angle_weights | `true` reproduces stack noise from runs made before the degree/radian fix (default `false`)                                                                                                             |
+| legacy_noise_seabed        | `true` reproduces the noise level of runs made before the seabed fix (about 1.5x more noise; default `false`)                                                                                      |
 
 ### Rock properties
 

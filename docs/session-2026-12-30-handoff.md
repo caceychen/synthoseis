@@ -67,23 +67,57 @@ the pre-stack gathers. New config key `legacy_noise_angle_weights` (default
 the code before the fix. With the fix, only the 26 noisy seismic arrays change;
 geology, closures and labels are identical.
 
-**What this means for you:** stacks generated with the default settings
-before 30 Dec 2026 have slightly different noise from new ones. If a model was
-trained on old data, either regenerate it or set
-`legacy_noise_angle_weights: true` to keep producing matching data. Together
-with the Zoeppritz default change made in another session on 23 Dec
-(`zoeppritz_form: "exact"`, `"legacy"` to reproduce), seismic volumes from this
-branch differ from earlier ones by default; geology and labels do not.
+**What this means for you:** see section 7 (new baseline).
 
-## 3. Related issue found, not fixed
+## 3. Second fix: noise level measured from the wrong depth (fixed)
 
-The noise level is measured on reflectivity below a threshold
-`wb / (digi + 15) * digi` that, despite its name `wb_plus_15samples`, is not 15
-samples below the seabed (Rust measured about 0.84 × the seabed sample, so
-partly water column). Rust fixed this with a `legacy_seabed` opt-out. Fixing it
-in Python changes the noise level of every run, so it was left for your
-decision; it is listed in
-[geocrawler-migration-status.md](geocrawler-migration-status.md#known-issues).
+Each stack's noise is scaled to `std(reflectivity) / (signal-to-noise ratio)`.
+The reflectivity was measured below `wb / (digi + 15) * digi`. The depth maps
+are in **samples**, so this is about 0.21 × the seabed sample at 4 ms (the Rust
+notes assumed metres and quoted 0.84; that was wrong for Python). The window
+therefore included the **seabed reflection** (|r| ≈ 0.38, about 70 times typical
+sub-seabed reflectivity), which inflated the measured level.
+
+Measured on a seeded 50 × 50 × 400 model: reflectivity std 0.0238 (old window)
+vs 0.0157 (below the seabed). **Old runs had about 1.5× too much noise, i.e. an
+effective signal-to-noise ratio about 3.6 dB lower than configured.**
+
+Fix: `Seismic.noise_mask_top` measures from the seabed (= the Rust default).
+`legacy_noise_seabed: true` reproduces earlier runs (verified byte for byte on
+all 71 arrays); the fix changes only the 26 noisy seismic arrays. The gathers
+use the same noise level.
+
+Rust finding (not changed): Rust's `legacy_noise_mask_threshold` multiplies the
+seabed by `digi` first, so its "legacy" mode does not reproduce Python's legacy
+threshold. Only Rust's legacy-comparison statistics are affected.
+
+## 3a. Review: rock physics and code
+
+An independent review read the Python pipeline; every finding acted on was
+re-checked on real model output.
+
+### Fixed
+
+| # | Problem | Impact | Fix |
+| --- | --- | --- | --- |
+| 1 | **Angle stacks written under the wrong angle when QC volumes are on** (`model_qc_volumes`, on in `example.json` and the dashboard). The 0° and 45° QC channels sit at the start/end of the array, but the writer took channels 0, 1, 2: the files named 7°, 15°, 24° held **0°, 7°, 15°**; 24° was never written. Verified: the "24°" file equalled the 15° data to 5e-8. Since the 2023 initial commit | **High**: wrong AVO in every QC-on dataset; disagreed with the AVA labels and gathers (which were indexed correctly) | `SeismicVolume.stack_idx` picks the requested channels for export, full stacks, noise normalisation, closure logging. Verified: each file now matches its angle (misfit 5e-8). QC-off runs are byte-identical to before |
+| 2 | Full stacks averaged the 0° and 45° QC channels too | High (QC on) | Same fix: only the requested angles are stacked |
+| 3 | RMO augmentation got 5 channels with 3 trajectories: 2 output channels were all zero, the others had wrong-angle moveout | High (QC on) | RMO now receives only the requested stacks; the mean-removal handles any number of angles |
+| 4 | The relative-impedance (cumsum) filter's fixed 100 Hz cut is above Nyquist for `digi` ≥ 5 ms: such runs crashed after the expensive geology steps | Medium | Cut capped at 0.8 × Nyquist (= exactly 100 Hz at 4 ms, so default output unchanged) |
+
+No legacy option for 1–3: reproducing mislabelled files has no use. If you
+need old QC-on outputs, check out an older commit.
+
+### Not fixed: your decision (ranked)
+
+| # | Problem | Why not fixed now |
+| --- | --- | --- |
+| A | **Depth vs time.** The vertical axis is built in depth (sample × `digi` metres drives the rock-physics trends), but filters, `sample_rate_ms` and the wedge/gather previews treat `digi` as milliseconds. A 4 m cell at 3000 m/s is 2.7 ms two-way time, not 4 ms, so frequencies, tuning thickness and event times are not physical | The biggest physics issue, but fixing it means a depth-to-time conversion of every volume and label. The Rust engine already does this ([depth-to-time.md](depth-to-time.md)); porting it is a project |
+| B | **Seawater has shear velocity 1000 m/s** (`Seismic.water_properties`). Water has none; at 30° the seabed reflection is 0.504 instead of 0.535 | Needs an acoustic–elastic Zoeppritz branch (the kernel divides by Vs); affects only the seabed event |
+| C | **Post-critical reflectivity loses its phase**: the kernel keeps only the real part of a complex coefficient (e.g. 124° phase at 40° for a strong velocity increase such as salt) | Needs complex convolution or a post-critical mask; matters for salt and hard interfaces at far angles |
+| D | **"Normalized" volumes are histogram-equalised**: a nonlinear mapping (shared by all angles) that distorts amplitude ratios, so intercept/gradient are not preserved; the "final" AVA labels are measured on these | Design choice. For quantitative AVO use the non-normalised `seismicCubes_*_degrees` files |
+| E | **Partial-voxel lithology counts each voxel's first contribution twice** (e.g. 25 % sand voxel labelled 0.5); net-to-gross is correct. Original code, kept on purpose by the vectorised port | Changes geology labels; needs its own legacy option |
+| F | The optional `backus` mixing averages λ and μ separately (vertical Vp error about −18 %); the default `inv_vel` is not affected | Not used by default |
 
 ## 3b. Disk space: use /scratch, not /tmp
 
@@ -106,7 +140,7 @@ large runs. Tests: `pytest --basetemp=/scratch/$USER/tmp/pytest`.
 
 | Suite | Result |
 | --- | --- |
-| Python (`pytest tests`, MDIO binding tests excluded: they need the Rust extension) | 962 passed, 34 expected failures (xfail) |
+| Python (`pytest tests`, MDIO binding tests excluded: they need the Rust extension) | 969 passed, 34 expected failures (xfail), after all fixes |
 | Web app (`npx vitest run`, `tsc`) | 201 passed, type check clean |
 | Rust (`cargo test --workspace`) | **Not run locally**: the upstream merge added crate versions that are not cached, and the proxy blocks crates.io. Upstream's nightly CI passed on the same Rust code |
 
@@ -118,10 +152,36 @@ page, opt-in pre-stack angle gathers (`angle_gathers`), per-output parameters in
 *Results*, the bandpass-filter preview (the pipeline has no Ricker wavelet), and
 the fixed reading of `parameters.db`.
 
-## 6. What to do next
+## 6. Branches and worktrees
 
-1. Push when ready: `git push origin feat/public-rpm-ava-recipes master`
+All 16 worktrees and 20 local branches whose commits are contained in this
+branch were removed (`fix/webapp-stale-tests` held an identical copy of a merged
+commit). Left: `feat/public-rpm-ava-recipes` and `master` (fast-forwarded to
+the same commit). The old `uv.lock` stash is still there (`git stash list`).
+
+PR #2 on GitHub (`feat/public-rpm-ava-recipes`) was **not** up to date: the
+three commits of this morning had not been pushed, and GitHub had merged newer
+upstream work (NMO stretch, CI pins) into the remote branch. Both are now merged
+locally without conflicts (commit `461a44f5`).
+
+## 7. New baseline: what changed in default outputs
+
+| Change | Affects | Reproduce old behaviour |
+| --- | --- | --- |
+| Exact Zoeppritz (23 Dec, other session) | all seismic | `zoeppritz_form: "legacy"` |
+| Noise angle weights in radians | noisy seismic | `legacy_noise_angle_weights: true` |
+| Noise level measured below the seabed (about 1.5× less noise) | noisy seismic, gathers | `legacy_noise_seabed: true` |
+| Stack files hold their labelled angle (QC volumes on) | seismic file contents, full stacks, RMO | none (older commit) |
+
+Geology, horizons, closures and labels are unchanged. Regenerate training data
+once on this branch and treat it as the new baseline; mixing old and new data
+mixes different noise levels and, for QC-on runs, mislabelled angles.
+
+## 8. What to do next
+
+1. Push: `git push origin feat/public-rpm-ava-recipes master`, then merge PR #2
    (pushing `master` also closes PR #1 as merged).
-2. Decide on the seabed-threshold fix (section 3).
-3. Regenerate `uv.lock` with a current `uv`.
-4. Optionally remove the merged worktrees.
+2. Regenerate the training data you rely on (section 7).
+3. Decide on the open physics items, most important first: depth-to-time (A),
+   then water shear velocity (B) and post-critical phase (C).
+4. Regenerate `uv.lock` with a current `uv`.

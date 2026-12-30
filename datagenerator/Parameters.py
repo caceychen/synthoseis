@@ -778,6 +778,13 @@ class Parameters:
                 "legacy_noise_angle_weights must be true or false, "
                 f"got {self.legacy_noise_angle_weights!r}"
             )
+        # The noise level is set from the reflectivity below the seabed. True
+        # reproduces runs made before the fix, which measured from about a fifth of
+        # the seabed depth: that included the strong seabed reflection, so the noise
+        # was about 1.5x too strong (S/N about 3.6 dB below the configured value).
+        self.legacy_noise_seabed = d.get("legacy_noise_seabed", False)
+        if not isinstance(self.legacy_noise_seabed, bool):
+            raise ValueError(f"legacy_noise_seabed must be true or false, got {self.legacy_noise_seabed!r}")
         # Opt-in (default off): pre-stack angle gathers written to
         # seismic/angle_gather_<stamp>.zarr. Draws no random numbers.
         from datagenerator.angle_gathers import parse_angle_gathers

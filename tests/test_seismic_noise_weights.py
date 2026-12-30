@@ -56,3 +56,21 @@ def test_config_flag_is_validated(tmp_path):
     p = Parameters(_base_config(tmp_path, legacy_noise_angle_weights="yes"), test_mode=50)
     with pytest.raises(ValueError, match="legacy_noise_angle_weights"):
         p.setup_model(seed=1)
+
+
+def test_noise_mask_starts_at_the_seabed():
+    from datagenerator.Seismic import noise_mask_top
+
+    seabed = np.array([[38.0, 50.0]])  # samples
+    np.testing.assert_array_equal(noise_mask_top(seabed, 4), seabed)
+    # Legacy: seabed / (digi + 15) * digi = 0.21 x the seabed sample at 4 ms (mostly water column).
+    np.testing.assert_allclose(noise_mask_top(seabed, 4, legacy=True), seabed * 4 / 19)
+
+
+def test_seabed_flag_is_validated(tmp_path):
+    from datagenerator.Parameters import Parameters
+    from tests.test_reproducibility import _base_config
+
+    p = Parameters(_base_config(tmp_path, legacy_noise_seabed=1), test_mode=50)
+    with pytest.raises(ValueError, match="legacy_noise_seabed"):
+        p.setup_model(seed=1)

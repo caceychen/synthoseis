@@ -64,6 +64,8 @@ export interface SimulationConfig {
   angle_gathers?: AngleGatherSettings;
   /** true reproduces stack noise from before the degree/radian fix */
   legacy_noise_angle_weights?: boolean;
+  /** true reproduces the noise level from before the seabed-mask fix */
+  legacy_noise_seabed?: boolean;
 }
 
 export interface RunRecord {

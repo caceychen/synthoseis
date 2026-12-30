@@ -53,6 +53,10 @@ class SeismicVolume(Geomodel):
             self.angles = tuple(sorted(set((0,) + self.cfg.incident_angles + (45,))))
         else:
             self.angles = self.cfg.incident_angles
+        # Channels of self.angles holding the requested stacks, in incident_angles order.
+        # With model_qc_volumes the 0 and 45 degree QC channels are interleaved, so the
+        # requested stacks are not simply the first ones.
+        self.stack_idx = [self.angles.index(a) for a in self.cfg.incident_angles]
         if self.cfg.verbose:
             print(f"Angles: {self.angles}")
 
@@ -195,9 +199,7 @@ class SeismicVolume(Geomodel):
             fname = f"seismicCubes_RFC_{filename_suffix}_"
         _ = self.write_final_cubes_to_disk(bandlimited, fname)
         if stack:
-            rfc_fullstack = self.stack_substacks(
-                [bandlimited[x, ...] for x, _ in enumerate(self.angles)]
-            )
+            rfc_fullstack = self.stack_substacks([bandlimited[x, ...] for x in self.stack_idx])
             rfc_fullstack_scaled = self._scale_seismic(rfc_fullstack)
             self.write_cube_to_disk(
                 rfc_fullstack_scaled,
@@ -211,9 +213,7 @@ class SeismicVolume(Geomodel):
             fname = f"seismicCubes_cumsum_{filename_suffix}_"
         normalised_cumsum = self.write_final_cubes_to_disk(cumsum, fname)
         if stack:
-            rai_fullstack = self.stack_substacks(
-                [cumsum[x, ...] for x, _ in enumerate(self.angles)]
-            )
+            rai_fullstack = self.stack_substacks([cumsum[x, ...] for x in self.stack_idx])
             rai_fullstack_scaled = self._scale_seismic(rai_fullstack)
             self.write_cube_to_disk(
                 rai_fullstack_scaled,
@@ -356,6 +356,12 @@ class SeismicVolume(Geomodel):
         )
         return path
 
+    def _final_in_angle_order(self, final_data, idx):
+        """``final_data`` channels for ``self.angles[idx]``; it holds the requested stacks in incident_angles order."""
+        final = np.asarray(final_data)
+        order = [float(a) for a in self.cfg.incident_angles]
+        return final[[order.index(float(self.angles[i])) for i in idx]]
+
     def write_ava_label_volumes(self, final_data):
         """Write measured AVA labels and AVA semantics (opt-in ``ava_labels``).
 
@@ -405,7 +411,7 @@ class SeismicVolume(Geomodel):
         measured = {}
         for tag, source, data in (
             ("clean", "rfc_raw (noise-free reflectivity)", self.rfc_raw[:][idx]),
-            ("final", "normalised cumsum (noise added, band-limited)", np.asarray(final_data)[idx]),
+            ("final", "normalised cumsum (noise added, band-limited)", self._final_in_angle_order(final_data, idx)),
         ):
             intercept, gradient, labels = measure_ava_volumes(angles, data, depth_samples)
             if scheme == "textbook":
@@ -502,19 +508,22 @@ class SeismicVolume(Geomodel):
         return scaled_data
 
     def write_final_cubes_to_disk(self, dat, name):
+        """Write the requested angle stacks (raw and normalised); return the normalised ones.
+
+        ``dat`` holds either every channel of ``self.angles`` (then the requested
+        stacks are picked with ``stack_idx``; the 0/45 degree QC channels are not
+        written here) or only the requested stacks, in ``incident_angles`` order.
+        Runs before this fix wrote channels 0, 1, 2 under the requested angle names,
+        so with model_qc_volumes the files named 7/15/24 degrees held 0/7/15 degrees.
+        """
+        if dat.shape[0] == len(self.angles):
+            dat = dat[self.stack_idx]
         scaled_data = self._scale_seismic(dat)
 
         # Apply scaling factors to N, M, F cubes from csv file before determining clip limits
-        factor_near = self.cfg.rpm_scaling_factors["nearfactor"]
-        factor_mid = self.cfg.rpm_scaling_factors["midfactor"]
-        factor_far = self.cfg.rpm_scaling_factors["farfactor"]
-        cube_incr = 0
-        if self.cfg.model_qc_volumes and dat.shape[0] > 3:
-            # 0 degrees has been added at start, and 45 at end
-            cube_incr = 1
-        scaled_data[0 + cube_incr, ...] *= factor_near
-        scaled_data[1 + cube_incr, ...] *= factor_mid
-        scaled_data[2 + cube_incr, ...] *= factor_far
+        scaled_data[0, ...] *= self.cfg.rpm_scaling_factors["nearfactor"]
+        scaled_data[1, ...] *= self.cfg.rpm_scaling_factors["midfactor"]
+        scaled_data[2, ...] *= self.cfg.rpm_scaling_factors["farfactor"]
 
         seismic_dir = os.path.join(self.cfg.work_subfolder, "seismic")
         os.makedirs(seismic_dir, exist_ok=True)
@@ -631,16 +640,13 @@ class SeismicVolume(Geomodel):
             np.isnan(np.min(wb_map)) or 0 in wb_map and not np.all(wb_map == 0)
         ):  # If wb contains nan's or at least one 0, this will return True
             wb_map = infill_surface(wb_map)
-        wb_plus_15samples = wb_map / (self.cfg.digi + 15) * self.cfg.digi
+        legacy_seabed = getattr(self.cfg, "legacy_noise_seabed", False)
+        mask_top = noise_mask_top(wb_map, self.cfg.digi, legacy=legacy_seabed)
 
         # Use the Middle angle cube for normalisation
-        if self.cfg.model_qc_volumes:
-            # 0 and 45 degree cubes have been added
-            norm_cube = self.rfc_raw[2, ...]
-        else:
-            norm_cube = self.rfc_raw[1, ...]
+        norm_cube = self.rfc_raw[self.stack_idx[1], ...]
         data_below_seafloor = norm_cube[
-            mute_above_seafloor(wb_plus_15samples, np.ones(norm_cube.shape, "float"))
+            mute_above_seafloor(mask_top, np.ones(norm_cube.shape, "float"))
             != 0.0
         ]
         data_std = data_below_seafloor.std()
@@ -740,7 +746,9 @@ class SeismicVolume(Geomodel):
         To replicate this, apply a butterworth filter to the data using 2, 100Hz frequency limits
         todo: make an ormsby function"""
         cumsum = data.cumsum(axis=-1)
-        return self.apply_bandlimits(cumsum, (2.0, 100.0))
+        # 100 Hz is above Nyquist from 5 ms sampling (filter design fails); cap it at
+        # 0.8 x Nyquist, which is exactly 100 Hz at 4 ms (unchanged there).
+        return self.apply_bandlimits(cumsum, (2.0, min(100.0, 0.8 * 500.0 / self.cfg.digi)))
 
     @staticmethod
     def stack_substacks(cube_list):
@@ -871,11 +879,7 @@ class SeismicVolume(Geomodel):
             residual_times = rmo_indices.mean(axis=-1) - np.arange(
                 angle_gather.shape[0]
             )
-            residual_rmo_indices = rmo_indices * 1.0
-            residual_rmo_indices[:, 0] -= residual_times
-            residual_rmo_indices[:, 1] -= residual_times
-            residual_rmo_indices[:, 2] -= residual_times
-            _rmo_indices = residual_rmo_indices
+            _rmo_indices = rmo_indices - residual_times[:, None]
         else:
             _rmo_indices = rmo_indices
 
@@ -1859,6 +1863,22 @@ class RFC:
             return np.radians(self.theta)
         else:
             return np.radians(self.theta).astype(complex)
+
+
+def noise_mask_top(seabed_samples, digi, legacy=False):
+    """First sample (per trace) used to measure the reflectivity level that sets the noise.
+
+    The noise of each stack is scaled to ``std(reflectivity below this sample) / snr``.
+    The default is the seabed itself, so the measurement covers sub-seabed
+    reflectivity only (= the Rust default). ``legacy=True`` reproduces the
+    original expression ``seabed / (digi + 15) * digi`` (named
+    ``wb_plus_15samples``, but with the depth maps in samples it is about 0.21 x
+    the seabed sample at digi = 4). That window includes the seabed reflection
+    (|r| ~ 0.4, ~70x typical sub-seabed reflectivity), which inflated the measured
+    level about 1.5x, so legacy noise is ~1.5x stronger than the configured S/N.
+    """
+    seabed_samples = np.asarray(seabed_samples, dtype=float)
+    return seabed_samples / (digi + 15) * digi if legacy else seabed_samples
 
 
 def hilterman_noise_weights(angle_deg, legacy=False):

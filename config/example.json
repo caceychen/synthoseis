@@ -45,6 +45,7 @@
   "ava_labels": false,
   "zoeppritz_form": "exact",
   "legacy_noise_angle_weights": false,
+  "legacy_noise_seabed": false,
   "angle_gathers": {
     "enabled": false,
     "angle_min": 5,
