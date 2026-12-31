@@ -5,6 +5,11 @@ and labels follow the same random draws, but seismic volumes and the vertical
 axis differ from earlier runs. This page lists every change, how to reproduce
 the old behaviour, and the validation that the new methods are correct.
 
+**Regenerate training data on this version and do not mix it with data made
+before 30 Dec 2026:** the vertical axis (now two-way time) and the seismic
+amplitudes differ. To keep producing data that matches an old set, turn on the
+`legacy_*` switches below instead.
+
 Validation report with numbers: [validation/report.md](validation/report.md).
 Re-run it after any change to the seismic code:
 
