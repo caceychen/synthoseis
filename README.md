@@ -19,6 +19,9 @@ GeoCrawler merge (this fork): capabilities, what was and was not carried over,
 and how to test — [docs/geocrawler-migration-status.md](docs/geocrawler-migration-status.md).
 Public rock physics and AVA target control, decisions and open suggestions —
 [docs/ava-recipes-public-rpm.md](docs/ava-recipes-public-rpm.md).
+Changes of December 2026 (two-way time, physics fixes, new baseline): start with the
+hand-off [docs/session-2026-12-30-handoff.md](docs/session-2026-12-30-handoff.md), then
+[docs/new-baseline-validation.md](docs/new-baseline-validation.md).
 
 ## Installation
 
